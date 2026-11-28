@@ -66,6 +66,7 @@ User and developer guide: `docs/library.md`. Keep it current when behaviour chan
 | Book text index, search, page rendering for lookups | `src/server/book-lookup.ts` |
 | Model call, lookup tools, instructions | `src/agent/book-reader.ts` |
 | pdf.js asset allowlist | `src/server/pdfjs-assets.ts` |
+| Browsing the computer for a PDF (`GET /api/books/browse`, read-only, under the learner-file guard; a plain module, not part of the `books` singleton) | `src/server/book-browse.ts`, dialog in `components/library/file-browser.tsx`, opened from `pick-pdf.tsx` in browser mode |
 | Courses (folders and books read as one view, no storage of its own) | `src/server/courses.ts` |
 | Routes | `app/api/books/**`, `app/api/courses/**`, `app/library/**` (reader `[id]`, course page `course/[id]`), `app/pdfjs/[...file]` |
 | Reader UI | `components/library/` (`book-reader.tsx`, `pdf-page.tsx`, `thread-panel.tsx`, `use-book-threads.ts`, `pdf.ts`, `images.ts`, `library-screen.tsx`, `course-screen.tsx`, `pick-pdf.tsx`) |
@@ -77,7 +78,7 @@ Touch points in upstream files (expect merge work when pulling upstream): `compo
 
 - Built in core, additively; not as a plugin.
 - A Library door in the sidebar, a library page, a reader page with the panel docked right.
-- Books are referenced by path with a fingerprint; the PDF is never copied.
+- Books were first referenced by path only. On 2026-11-28 the owner asked for the PDF to be copied into the app's data, and approved my proposal: **a copy by default, with the option not to**. A book now keeps its own copy (`copied: true`, file at `data/books/<id>/book.pdf`, origin in `sourcePath`) unless the "Keep a copy in the app" box is unticked; then it is a pointer, as before.
 - Selection is by region (drag a rectangle, sent to the model as an image), not by text.
 - On 2026-11-28 they asked for three more things, built the same day with these defaults of mine (not yet confirmed by them): notes with pictures pinned to a region; brain teasers as a one-click thread; a course as the existing top-level session folder plus a `courseId` on books, shown in the Library instead of a new sidebar door.
 
@@ -105,6 +106,8 @@ Local files under `data/` (git-ignored, no backup, no sync; override with `LH_DA
 - `data/books/<id>/book.json`: the whole record (book, `courseId`, threads, highlights, bank entries with their review history, notes), rewritten on each change.
 - `data/books/<id>/images/<sha256>.png|jpg`: region and page captures and note pictures, stored once per content.
 - `data/books/<id>/text.json`: extracted page text for search.
+- `data/books/<id>/book.pdf`: the app's own copy of the PDF, for books that keep one. The store reads such a book with this file's current location as its `path`, so the data folder can move.
+- `data/books/.uploads/<id>.part`: a PDF arriving from the browser in pieces (`POST /api/books/upload`, 8 MiB pieces, because the proxy limits request bodies to about 26 MB).
 
 Known limit: one JSON blob per book, and no cross-book view (for example "everything due across all books") without reading every record.
 

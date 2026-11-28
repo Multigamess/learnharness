@@ -8,9 +8,11 @@
  * answer is saved to the book record. One run per thread; different threads
  * answer independently.
  *
- * Nothing here copies the PDF. Paths pass the learner-file guard (sensitive
- * locations refused, optional allowed-folder policy honored) and must begin
- * with a PDF header.
+ * A book keeps its own copy of the PDF by default, or only points at the
+ * learner's file. Either way the learner's path passes the learner-file guard
+ * (sensitive locations refused, optional allowed-folder policy honored) and
+ * the file must begin with a PDF header. A PDF can also arrive from the
+ * browser in pieces; it then becomes the book's copy.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -23,7 +25,7 @@ import {
 	BOOK_NOTE_MAX_IMAGES, isBookNoteId, newBookNoteId, type BookNote, type BookNoteUpdate, type BookRegion,
 	type BookEntry, type BookEntryInput, type BookEntryRating, type BookEntryUpdate,
 	isBookHighlightId, isBookId, isBookImageId, isBookThreadId, newBookHighlightId, newBookId, newBookMessageId, newBookThreadId, parseByteRange,
-	type BookAddInput, type BookAskInput, type BookDetail, type BookFingerprint, type BookHighlight, type BookHighlightColor,
+	type BookAddInput, type BookAskInput, type BookDetail, type BookFingerprint, type BookHighlight, type BookHighlightColor, type BookUploadInput,
 	type BookHighlightInput, type BookImageInput, type BookRecord,
 	type BookSummary, type BookThread, type BookThreadMessage, type BookUpdateInput,
 } from "../core/books.ts";
@@ -79,6 +81,8 @@ export interface BookService {
 	get(id: string): BookDetail | null;
 	add(input: BookAddInput): Response;
 	update(id: string, input: BookUpdateInput): Response;
+	/** One piece of a PDF sent by the browser; the last piece creates the book. */
+	upload(input: BookUploadInput, bytes: Uint8Array): Response;
 	remove(id: string): boolean;
 	file(id: string, request: Request): Response;
 	image(id: string, imageId: string): Response;
@@ -161,7 +165,8 @@ function inspectPdf(input: string, resolvePath: (input: string) => string): { pa
  *  at a file again re-runs the learner-file guard. */
 function locatePdf(book: BookRecord): fs.Stats | null {
 	try {
-		if (!samePath(fs.realpathSync.native(book.path), book.path)) return null;
+		// The app's own copy is where the store says it is; only a learner's path can have been swapped.
+		if (!book.copied && !samePath(fs.realpathSync.native(book.path), book.path)) return null;
 		const stat = fs.statSync(book.path);
 		return stat.isFile() ? stat : null;
 	} catch {
@@ -185,6 +190,8 @@ function summarize(book: BookRecord): BookSummary {
 		highlightCount: book.highlights?.length ?? 0, available: isAvailable(book),
 		entryCount: book.entries?.length ?? 0, dueCount: (book.entries ?? []).filter((entry) => isEntryDue(entry, new Date())).length,
 		noteCount: book.notes?.length ?? 0,
+		copied: book.copied === true,
+		...(book.sourcePath !== undefined ? { sourcePath: book.sourcePath } : {}),
 		...(book.courseId !== undefined ? { courseId: book.courseId } : {}),
 		...(book.pageCount !== undefined ? { pageCount: book.pageCount } : {}),
 		...(book.lastPage !== undefined ? { lastPage: book.lastPage } : {}),
@@ -251,8 +258,11 @@ export function createBookService(deps: BookServiceDeps): BookService {
 			if (err instanceof BookPathError) return error(err.message, 400);
 			throw err;
 		}
-		// The same file added twice is the same book.
-		const existing = store.listBooks().find((book) => samePath(book.path, inspected.path));
+		// The same file added twice is the same book: by its location, or, when a copy is kept, by its content.
+		const sameContent = (book: BookRecord) => book.fingerprint.size === inspected.fingerprint.size && book.fingerprint.head === inspected.fingerprint.head;
+		const existing = store.listBooks().find((book) => samePath(book.path, inspected.path)
+			|| (book.sourcePath !== undefined && samePath(book.sourcePath, inspected.path))
+			|| (input.copy === true && book.copied === true && sameContent(book)));
 		if (existing) {
 			// Added from a course page: a book already in the library is filed there.
 			const filed = input.courseId !== undefined && existing.courseId !== input.courseId
@@ -260,9 +270,21 @@ export function createBookService(deps: BookServiceDeps): BookService {
 				: existing;
 			return Response.json({ book: summarize(filed), existing: true });
 		}
+		const id = newBookId();
+		if (input.copy) {
+			try {
+				store.importPdf(id, inspected.path);
+			} catch (err) {
+				console.error(`[book ${id}] copying the PDF failed:`, err);
+				store.deleteBook(id);
+				return error("The PDF could not be copied into the app. Check the free space on the disk.", 500);
+			}
+		}
 		const book: BookRecord = {
-			version: CURRENT_BOOK_VERSION, id: newBookId(), title: input.title ?? bookTitleFromPath(inspected.path),
-			path: inspected.path, fingerprint: inspected.fingerprint, addedAt: new Date().toISOString(), threads: [],
+			version: CURRENT_BOOK_VERSION, id, title: input.title ?? bookTitleFromPath(inspected.path),
+			path: input.copy ? store.pdfPath(id) : inspected.path,
+			...(input.copy ? { copied: true, sourcePath: inspected.path } : {}),
+			fingerprint: inspected.fingerprint, addedAt: new Date().toISOString(), threads: [],
 			...(input.courseId !== undefined ? { courseId: input.courseId } : {}),
 		};
 		store.saveBook(book);
@@ -282,6 +304,18 @@ export function createBookService(deps: BookServiceDeps): BookService {
 			}
 		}
 		const different = relocated !== undefined && (relocated.fingerprint.size !== current.fingerprint.size || relocated.fingerprint.head !== current.fingerprint.head);
+		// Bringing the PDF into the app: from its new location when one is given, else from where it is.
+		const adopt = (current.copied === true && relocated !== undefined) || (input.copy === true && !current.copied);
+		if (adopt) {
+			const from = relocated?.path ?? (locatePdf(current) ? current.path : null);
+			if (from === null) return error("The PDF is no longer at its saved location. Locate it first.", 409);
+			try {
+				store.importPdf(id, from);
+			} catch (err) {
+				console.error(`[book ${id}] copying the PDF failed:`, err);
+				return error("The PDF could not be copied into the app. Check the free space on the disk.", 500);
+			}
+		}
 		const saved = store.updateBook(id, (current) => {
 			// null takes the book out of its course: the key goes, it is not stored as null.
 			const { courseId: filedUnder, ...rest } = current;
@@ -291,6 +325,7 @@ export function createBookService(deps: BookServiceDeps): BookService {
 			...book,
 			...(input.title !== undefined ? { title: input.title } : {}),
 			...(relocated ? { path: relocated.path, fingerprint: relocated.fingerprint } : {}),
+			...(adopt ? { copied: true, path: store.pdfPath(id), sourcePath: relocated?.path ?? current.sourcePath ?? current.path } : {}),
 			...(input.lastPage !== undefined ? { lastPage: input.lastPage } : {}),
 			...(input.pageCount !== undefined ? { pageCount: input.pageCount } : {}),
 			...(input.opened ? { openedAt: new Date().toISOString() } : {}),
@@ -301,6 +336,53 @@ export function createBookService(deps: BookServiceDeps): BookService {
 			book: summarize(saved),
 			...(different ? { notice: "This file differs from the one originally added. Saved threads may no longer line up with its pages." } : {}),
 		});
+	}
+
+	function upload(input: BookUploadInput, bytes: Uint8Array): Response {
+		if (bytes.length === 0 || input.offset + bytes.length > input.total) return error("This piece does not fit the file being sent.", 400);
+		let received: number;
+		try {
+			received = store.appendUpload(input.uploadId, input.offset, bytes);
+		} catch {
+			store.discardUpload(input.uploadId);
+			return error("The upload got out of step. Add the file again.", 409);
+		}
+		if (received < input.total) return Response.json({ received });
+		// The last piece: the file is whole. It must be a PDF, and it may be a book the library already has.
+		const part = store.uploadPath(input.uploadId);
+		let fingerprint: BookFingerprint;
+		try {
+			const head = readHead(part);
+			if (!hasPdfHeader(head)) { store.discardUpload(input.uploadId); return error("That file is not a PDF.", 400); }
+			fingerprint = { size: fs.statSync(part).size, head: createHash("sha256").update(head).digest("hex") };
+		} catch {
+			store.discardUpload(input.uploadId);
+			return error("The file could not be read.", 500);
+		}
+		const existing = store.listBooks().find((book) => book.fingerprint.size === fingerprint.size && book.fingerprint.head === fingerprint.head);
+		if (existing) {
+			store.discardUpload(input.uploadId);
+			const filed = input.courseId !== undefined && existing.courseId !== input.courseId
+				? store.updateBook(existing.id, (book) => ({ ...book, courseId: input.courseId })) ?? existing
+				: existing;
+			return Response.json({ book: summarize(filed), existing: true });
+		}
+		const id = newBookId();
+		try {
+			store.adoptUpload(input.uploadId, id);
+		} catch (err) {
+			console.error(`[book ${id}] keeping the uploaded PDF failed:`, err);
+			store.discardUpload(input.uploadId);
+			store.deleteBook(id);
+			return error("The PDF could not be kept in the app. Check the free space on the disk.", 500);
+		}
+		const book: BookRecord = {
+			version: CURRENT_BOOK_VERSION, id, title: bookTitleFromPath(input.name), path: store.pdfPath(id), copied: true,
+			fingerprint, addedAt: new Date().toISOString(), threads: [],
+			...(input.courseId !== undefined ? { courseId: input.courseId } : {}),
+		};
+		store.saveBook(book);
+		return Response.json({ book: summarize(book), existing: false }, { status: 201 });
 	}
 
 	function remove(id: string): boolean {
@@ -705,7 +787,7 @@ export function createBookService(deps: BookServiceDeps): BookService {
 		return Response.json({ ok: true });
 	}
 
-	return { list, get, add, update, remove, file, image, ask, stop, deleteThread, addHighlight, updateHighlight, deleteHighlight,
+	return { list, get, add, update, upload, remove, file, image, ask, stop, deleteThread, addHighlight, updateHighlight, deleteHighlight,
 		addEntry, updateEntry, deleteEntry, reviewEntry, addNote, updateNote, deleteNote,
 		settled: (id, threadId) => runs.get(runKey(id, threadId))?.settled ?? Promise.resolve() };
 }

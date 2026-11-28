@@ -8,13 +8,14 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { BookOpenIcon, FileSymlinkIcon, FolderIcon, PencilIcon, Trash2Icon, XIcon } from "lucide-react";
+import { BookOpenIcon, FileSymlinkIcon, FolderIcon, HardDriveDownloadIcon, PencilIcon, Trash2Icon, XIcon } from "lucide-react";
 import { BOOK_TITLE_MAX_CHARS, type BookSummary, type CourseSummary } from "@/src/core";
 import { TopBar } from "@/components/top-bar";
 import { timeAgo } from "@/components/sidebar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { pdfPathsOf, PdfPathPicker, useDesktopPaths } from "./pick-pdf";
+import { pdfFilesOf, uploadPdf } from "./upload";
 import { t, tn } from "@/components/i18n";
 
 export async function failureOf(res: Response): Promise<string> {
@@ -39,6 +40,7 @@ export function BookRow({ book, courses = NO_COURSES, onChanged, onNotice }: { b
 	const api = `/api/books/${encodeURIComponent(book.id)}`;
 	const [mode, setMode] = useState<"idle" | "rename" | "remove" | "locate">("idle");
 	const [title, setTitle] = useState(book.title);
+	const [copying, setCopying] = useState(false);
 	const patch = async (body: Record<string, unknown>) => {
 		try {
 			const res = await fetch(api, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -93,7 +95,9 @@ export function BookRow({ book, courses = NO_COURSES, onChanged, onNotice }: { b
 						<span className="truncate font-prose text-base font-medium text-muted-foreground">{book.title}</span>
 					)}
 					<span className="font-ui text-xs text-muted-foreground">{marks}</span>
-					<span className="truncate font-ui text-xs text-muted-foreground/70" title={book.path}>{book.available ? fileName(book.path) : book.path}</span>
+					{book.copied
+						? <span className="truncate font-ui text-xs text-muted-foreground/70" title={book.sourcePath ?? book.path}>{t("copy kept in the app")}{book.sourcePath ? ` · ${fileName(book.sourcePath)}` : ""}</span>
+						: <span className="truncate font-ui text-xs text-muted-foreground/70" title={book.path}>{book.available ? fileName(book.path) : book.path}</span>}
 				</div>
 				{mode === "idle" && (
 					<div className="flex shrink-0 items-center gap-0.5">
@@ -104,6 +108,11 @@ export function BookRow({ book, courses = NO_COURSES, onChanged, onNotice }: { b
 								<option value="">{t("No course")}</option>
 								{courses.map((candidate) => <option key={candidate.id} value={candidate.id}>{candidate.name}</option>)}
 							</select>
+						)}
+						{!book.copied && book.available && (
+							<Button type="button" size="icon-sm" variant="ghost" data-testid="library-book-copy" disabled={copying}
+								aria-label={t("Keep a copy of {0} in the app", [book.title])} title={t("Keep a copy in the app, so the book survives if the file moves")}
+								onClick={() => { setCopying(true); void patch({ copy: true }).finally(() => setCopying(false)); }}><HardDriveDownloadIcon /></Button>
 						)}
 						<Button type="button" size="icon-sm" variant="ghost" aria-label={t("Rename {0}", [book.title])} title={t("Rename")} onClick={() => setMode("rename")}><PencilIcon /></Button>
 						<Button type="button" size="icon-sm" variant="ghost" aria-label={t("Remove {0} from the library", [book.title])} title={t("Remove from the library")} onClick={() => setMode("remove")}><Trash2Icon /></Button>
@@ -124,7 +133,10 @@ export function BookRow({ book, courses = NO_COURSES, onChanged, onNotice }: { b
 			)}
 			{mode === "remove" && (
 				<div className="flex flex-wrap items-center gap-2 pl-7 font-ui text-xs">
-					<span>{t("Remove this book with its {0}, {1}, {2} and {3}? The PDF file itself is not touched.", [tn(book.threadCount, "question", "questions"), tn(book.highlightCount, "highlight", "highlights"), tn(book.entryCount, "saved statement", "saved statements"), tn(book.noteCount, "note", "notes")])}</span>
+					<span>{t(book.copied
+						? "Remove this book with its {0}, {1}, {2} and {3}? The copy kept in the app is deleted; your original file is not touched."
+						: "Remove this book with its {0}, {1}, {2} and {3}? The PDF file itself is not touched.",
+					[tn(book.threadCount, "question", "questions"), tn(book.highlightCount, "highlight", "highlights"), tn(book.entryCount, "saved statement", "saved statements"), tn(book.noteCount, "note", "notes")])}</span>
 					<Button type="button" size="xs" variant="destructive" data-testid="library-remove-confirm" onClick={() => void remove()}>{t("Remove")}</Button>
 					<Button type="button" size="xs" variant="ghost" onClick={() => setMode("idle")}>{t("Keep")}</Button>
 				</div>
@@ -160,7 +172,7 @@ export function LibraryScreen() {
 	}, []);
 	useEffect(() => { void load(); }, [load]);
 
-	const add = async (paths: string[]) => {
+	const add = async (paths: string[], copy: boolean) => {
 		if (adding || paths.length === 0) return;
 		setAdding(true);
 		setNotice(null);
@@ -168,7 +180,7 @@ export function LibraryScreen() {
 		const problems: string[] = [];
 		for (const path of paths) {
 			try {
-				const res = await fetch("/api/books", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }) });
+				const res = await fetch("/api/books", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path, copy }) });
 				if (!res.ok) { problems.push(`${fileName(path)}: ${await failureOf(res)}`); continue; }
 				added.push(((await res.json()) as { book: BookSummary }).book.id);
 			} catch {
@@ -201,6 +213,23 @@ export function LibraryScreen() {
 		}
 	};
 
+	/** In a plain browser a dropped PDF has no path to point at: the file itself is sent, and the app keeps it. */
+	const upload = async (files: File[]) => {
+		if (adding || files.length === 0) return;
+		setAdding(true);
+		const added: string[] = [];
+		const problems: string[] = [];
+		for (const file of files) {
+			setNotice(t("Copying {0} into the app…", [file.name]));
+			const outcome = await uploadPdf(file, { onProgress: (fraction) => setNotice(t("Copying {0} into the app… {1}%", [file.name, Math.round(fraction * 100)])) });
+			if (outcome.ok) added.push(outcome.book.id); else problems.push(`${file.name}: ${outcome.error}`);
+		}
+		setAdding(false);
+		setNotice(problems.length ? problems.join(" ") : null);
+		if (files.length === 1 && added.length === 1) { router.push(`/library/${added[0]}`); return; }
+		await load();
+	};
+
 	const hasFiles = (event: React.DragEvent) => Array.from(event.dataTransfer.types).includes("Files");
 	return (
 		<div className="flex h-dvh min-w-0 flex-col" data-testid="library"
@@ -214,20 +243,28 @@ export function LibraryScreen() {
 				event.stopPropagation();
 				depth.current = 0;
 				setDragging(false);
-				if (!desktop) { setNotice(t("Dropping files works in the desktop app. Here, paste the PDF's full path instead.")); return; }
+				if (!desktop) {
+					const files = pdfFilesOf(event.dataTransfer.files);
+					if (files.length === 0) { setNotice(t("No PDF files were found in what you dropped.")); return; }
+					void upload(files);
+					return;
+				}
 				const paths = pdfPathsOf(Array.from(event.dataTransfer.files));
 				if (paths.length === 0) { setNotice(t("No PDF files were found in what you dropped.")); return; }
-				void add(paths);
+				// A dropped file follows the standing choice of the picker.
+				let copy = true;
+				try { copy = window.localStorage.getItem("lh-library-keep-copy") !== "no"; } catch { /* the default stands */ }
+				void add(paths, copy);
 			}}>
 			<TopBar>
 				<h1 className="min-w-0 truncate font-title text-3xl tracking-tight">{t("Library")}</h1>
 			</TopBar>
 			<div className="relative flex min-h-0 flex-1 flex-col overflow-y-auto">
 				<div className="flex flex-col gap-2 border-b border-border px-5 py-4">
-					<PdfPathPicker multiple action={t("Add")} busy={adding} onPaths={(paths) => void add(paths)} />
+					<PdfPathPicker multiple copyOption action={t("Add")} busy={adding} onPaths={(paths, copy) => void add(paths, copy)} />
 					<p className="font-ui text-xs text-muted-foreground">
-						{t("A book is a pointer to a PDF on your computer: the file stays where it is and is never copied.")}
-						{desktop ? t(" You can also drop PDFs here.") : t(" In the browser, paste the file's full path; the desktop app can also pick and drop files.")}
+						{t("Your PDF stays where it is. By default the app also keeps its own copy, so a book never breaks.")}
+						{desktop ? t(" You can also drop PDFs here.") : t(" Browse your folders, drop PDFs here, or paste a file's full path.")}
 					</p>
 				</div>
 				{notice && (
@@ -278,7 +315,7 @@ export function LibraryScreen() {
 					<div className="pointer-events-none absolute inset-2 z-50 flex items-center justify-center rounded-xl border-2 border-dashed border-primary bg-background/85 p-6 text-center backdrop-blur-sm">
 						<div className="flex max-w-md flex-col items-center gap-3">
 							<FileSymlinkIcon className="size-8 text-primary" aria-hidden="true" />
-							<span className="font-ui text-sm">{desktop ? t("Drop PDFs to add them to the library") : t("Dropping files works in the desktop app")}</span>
+							<span className="font-ui text-sm">{t("Drop PDFs to add them to the library")}</span>
 						</div>
 					</div>
 				)}

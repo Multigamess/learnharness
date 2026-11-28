@@ -2,8 +2,10 @@
  * THE LIBRARY (books wave): PDFs the learner reads inside the app, and the
  * questions they pin to regions of a page.
  *
- * A book is a REFERENCE to a PDF on disk (path + fingerprint) — the file is
- * never copied. A thread is one region of one page plus the learner's
+ * A book is a PDF on disk: by default the app keeps its OWN COPY of the file
+ * beside the record, so the book survives the original being moved; a book
+ * can instead be a REFERENCE to a file left where it is (path + fingerprint).
+ * A thread is one region of one page plus the learner's
  * questions about it; the region travels to the model as an image, because
  * extracted PDF text garbles formulas and scanned pages have none.
  *
@@ -29,6 +31,10 @@ export const BOOK_NOTE_MAX_IMAGES = 12;
 export const BOOK_NOTE_MAX_IMAGES_PER_REQUEST = 4;
 /** What a teaser thread opens with when the learner adds nothing of their own. */
 export const BOOK_TEASER_REQUEST = "Give me a brain teaser about this.";
+/** A PDF sent by the browser arrives in pieces of at most this many bytes. */
+export const BOOK_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+/** The largest PDF the browser may send. */
+export const BOOK_UPLOAD_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 /** The smallest region side, as a fraction of the page. */
 export const BOOK_REGION_MIN_FRACTION = 0.005;
 
@@ -221,8 +227,12 @@ export interface BookRecord {
 	version: number;
 	id: string;
 	title: string;
-	/** Absolute path of the PDF. The file stays where it is. */
+	/** Absolute path of the PDF: the app's own copy when `copied`, else the learner's file, left where it is. */
 	path: string;
+	/** The app keeps its own copy of the PDF in the book's folder. */
+	copied?: boolean;
+	/** copied only: where the PDF came from, for the learner's reference. */
+	sourcePath?: string;
 	fingerprint: BookFingerprint;
 	/** Reported by the reader after the document opens. */
 	pageCount?: number;
@@ -257,6 +267,9 @@ export interface BookSummary {
 	dueCount: number;
 	noteCount: number;
 	courseId?: string;
+	/** The app keeps its own copy of the PDF. */
+	copied: boolean;
+	sourcePath?: string;
 	/** False when the PDF is no longer readable at its path. */
 	available: boolean;
 }
@@ -267,6 +280,28 @@ export interface BookDetail {
 	available: boolean;
 	/** threadId → text streamed so far, for answers still being generated. */
 	answering: Record<string, string>;
+}
+
+// ─── browsing the computer for a PDF ─────────────────────────────────────────
+
+export interface BookBrowseEntry {
+	name: string;
+	/** Absolute path. */
+	path: string;
+}
+
+/** GET /api/books/browse: what one folder holds for the Library. */
+export interface BookBrowseListing {
+	/** The folder listed; null when only the starting places are shown. */
+	path: string | null;
+	/** Its parent; null at the top of a drive (going up then shows the places). */
+	parent: string | null;
+	/** Where browsing can start: the usual folders, then the drives. */
+	places: BookBrowseEntry[];
+	folders: BookBrowseEntry[];
+	files: (BookBrowseEntry & { size: number; modified: string; inLibrary: boolean })[];
+	/** The folder holds more entries than were listed. */
+	truncated: boolean;
 }
 
 // ─── courses ─────────────────────────────────────────────────────────────────
@@ -390,6 +425,8 @@ export interface BookAddInput {
 	title?: string;
 	/** File the book under this course. */
 	courseId?: string;
+	/** Keep the app's own copy of the PDF (the default over HTTP), or only point at the file. */
+	copy?: boolean;
 }
 
 function parseCourseId(raw: unknown): string {
@@ -404,7 +441,40 @@ export function parseBookAddInput(raw: unknown): BookAddInput {
 		path: parsePath(body.path),
 		...(body.title !== undefined ? { title: parseTitle(body.title) } : {}),
 		...(body.courseId !== undefined && body.courseId !== null ? { courseId: parseCourseId(body.courseId) } : {}),
+		copy: parseFlag(body.copy, "copy", true),
 	};
+}
+
+function parseFlag(raw: unknown, name: string, fallback: boolean): boolean {
+	if (raw === undefined) return fallback;
+	if (typeof raw !== "boolean") throw new BookInputError(`${name} must be a boolean`);
+	return raw;
+}
+
+/** One piece of a PDF sent by the browser. The last piece completes the book. */
+export interface BookUploadInput {
+	uploadId: string;
+	/** The file's name, for the book's title. */
+	name: string;
+	offset: number;
+	total: number;
+	courseId?: string;
+}
+
+/** The query of POST /api/books/upload. */
+export function parseBookUploadInput(query: URLSearchParams): BookUploadInput {
+	const uploadId = query.get("id") ?? "";
+	if (!/^[a-z0-9]{8,40}$/.test(uploadId)) throw new BookInputError("id is invalid");
+	const name = (query.get("name") ?? "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, BOOK_TITLE_MAX_CHARS);
+	if (!name) throw new BookInputError("name must be a non-empty string");
+	const number = (key: string) => { const value = Number(query.get(key)); if (!Number.isSafeInteger(value) || value < 0) throw new BookInputError(`${key} must be a non-negative integer`); return value; };
+	const offset = number("offset");
+	const total = number("total");
+	if (total === 0) throw new BookInputError("That file is empty.");
+	if (total > BOOK_UPLOAD_MAX_BYTES) throw new BookInputError("That file is too large.");
+	if (offset >= total) throw new BookInputError("offset is past the end of the file");
+	const courseId = query.get("courseId");
+	return { uploadId, name, offset, total, ...(courseId ? { courseId: parseCourseId(courseId) } : {}) };
 }
 
 export interface BookUpdateInput {
@@ -417,6 +487,8 @@ export interface BookUpdateInput {
 	opened?: boolean;
 	/** File the book under a course; null takes it out of its course. */
 	courseId?: string | null;
+	/** Bring the PDF into the app: from now on the book reads its own copy. */
+	copy?: true;
 }
 
 function parsePageNumber(raw: unknown, name: string): number {
@@ -439,6 +511,10 @@ export function parseBookUpdateInput(raw: unknown): BookUpdateInput {
 		out.opened = body.opened;
 	}
 	if (body.courseId !== undefined) out.courseId = body.courseId === null ? null : parseCourseId(body.courseId);
+	if (body.copy !== undefined) {
+		if (body.copy !== true) throw new BookInputError("copy can only be true");
+		out.copy = true;
+	}
 	if (Object.keys(out).length === 0) throw new BookInputError("nothing to update");
 	return out;
 }

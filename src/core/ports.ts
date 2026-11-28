@@ -303,8 +303,20 @@ export interface BookStore {
 	/** Read-modify-write under one synchronous section. Returns the saved
 	 *  record, or null when the book is unknown. */
 	updateBook(id: string, update: (current: BookRecord) => BookRecord): BookRecord | null;
-	/** Remove the book's directory: record and images. The PDF is untouched. */
+	/** Remove the book's directory: record, images and the app's own copy of
+	 *  the PDF when it keeps one. A referenced PDF is untouched. */
 	deleteBook(id: string): void;
+	/** Where a book's own copy of its PDF lives. */
+	pdfPath(id: string): string;
+	/** Copy a PDF into the book's directory, replacing an earlier copy. */
+	importPdf(id: string, sourcePath: string): void;
+	/** Where the pieces of an upload accumulate. */
+	uploadPath(uploadId: string): string;
+	/** Append a piece at `offset` (0 starts over). Returns the bytes received so far; throws when out of step. */
+	appendUpload(uploadId: string, offset: number, bytes: Uint8Array): number;
+	/** A completed upload becomes the book's own copy. */
+	adoptUpload(uploadId: string, id: string): void;
+	discardUpload(uploadId: string): void;
 	/** Store image bytes under their SHA-256 identity; returns that id. */
 	saveImage(id: string, bytes: Uint8Array, mimeType: "image/png" | "image/jpeg"): string;
 	/** A stored image, or null when absent. */

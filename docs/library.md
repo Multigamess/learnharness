@@ -4,11 +4,31 @@ The Library holds PDFs you read inside LearnHarness. While reading, you can ask 
 
 ## Add a book
 
-Open **Library** in the sidebar, then choose a PDF (desktop app), drop PDFs onto the page (desktop app), or paste a file's full path.
+Open **Library** in the sidebar, then:
 
-A book is a **pointer to the PDF on disk**. The file is never copied or uploaded: the app stores its path and a fingerprint. If you move or rename the file, the book shows as missing; use **Locate…** to point it at the new location. Your questions and highlights are kept. Removing a book from the Library deletes its questions and highlights, never the PDF.
+- in the browser, press **Browse…** to walk your folders and pick one or several PDFs, or drop PDFs onto the page;
+- in the desktop app, choose PDFs with the system's file dialog or drop them onto the page;
+- anywhere, paste a file's full path.
 
-The path passes the same guard as other learner files: known credential and private locations are refused, and the optional allowed-folders setting applies.
+**Browse…** opens a file browser inside the app: the usual folders and the drives on the left, the current folder's subfolders and PDFs on the right, a field to type or paste a folder's path, and a filter. Only folders and PDFs are listed. Click PDFs to select them and confirm, or double-click one to add it at once. PDFs already in the Library are marked. The browser reopens on the last folder you used. It is also what **Locate…** and a course's material use.
+
+The app cannot use the browser's own file dialog for this: a web page is never told the path of a file picked that way, and a book is a path.
+
+### A copy in the app, or a pointer to your file
+
+By default the app **keeps its own copy** of each PDF you add, in its data folder beside the book's questions and notes. Your file stays where it is and is never changed; the book simply no longer depends on it. Move it, rename it or delete it, and the book still opens. The copy travels with the data folder, so backing that folder up backs up the books too.
+
+Untick **Keep a copy in the app** before adding to make the book a **pointer** instead: the app then stores only the file's path and a fingerprint, which suits a very large scan you do not want twice on disk. A pointed-at book shows as missing when its file moves; use **Locate…** to point it at the new location. The choice is remembered for the next books.
+
+- A book added before this option existed, or added as a pointer, has a **keep a copy** button on its row in the Library.
+- A PDF dropped onto the page in the browser is always kept as a copy: the browser gives the app the file, not its location.
+- Adding the same PDF twice gives the same book, even under another file name when a copy is kept.
+- For a book with a copy, **Locate…** replaces the copy with another file (a new edition, say).
+- Removing a book deletes its questions, highlights, notes and the app's copy. Your own file is never touched.
+
+A copy costs disk space: each kept book exists twice on the computer.
+
+The path passes the same guard as other learner files: known credential and private locations are refused, and the optional allowed-folders setting applies. Browsing is under that guard too: protected folders are not offered and cannot be opened, hidden and system entries are not listed, and nothing is read but folder listings.
 
 ## Read
 
@@ -111,6 +131,8 @@ Under the learning-data folder:
 | Data | Files |
 | --- | --- |
 | The book record: path, reading position, course, threads (questions, explanations, recalls, teasers), highlights, bank entries and their recall history, notes | `books/<id>/book.json` |
+| The app's own copy of the PDF, when the book keeps one | `books/<id>/book.pdf` |
+| A PDF arriving from the browser, until its last piece | `books/.uploads/` |
 | The region and page images of each thread and bank entry, and the pictures in notes | `books/<id>/images/` |
 | Courses: the session folders and which session sits in which | the app's existing source organization file |
 
@@ -126,6 +148,7 @@ Library threads are separate from teaching sessions and from the knowledge graph
 | Recall scheduling (`nextEntrySchedule`) | [`src/core/books.ts`](../src/core/books.ts) |
 | The model call, its lookup tools and its instructions | [`src/agent/book-reader.ts`](../src/agent/book-reader.ts) |
 | Book text index, search and page rendering for lookups | [`src/server/book-lookup.ts`](../src/server/book-lookup.ts) |
+| Browsing the computer for a PDF (folder listings under the guard) | [`src/server/book-browse.ts`](../src/server/book-browse.ts), [`components/library/file-browser.tsx`](../components/library/file-browser.tsx) |
 | Courses: folders and books read as one view | [`src/server/courses.ts`](../src/server/courses.ts) |
 | Reader UI, the Library and course pages | [`components/library/`](../components/library/) |
 | Routes | `app/api/books/`, `app/api/courses/`, `app/library/`, `app/pdfjs/` |

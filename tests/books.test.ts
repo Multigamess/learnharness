@@ -19,6 +19,7 @@ const { createBookService } = await import("../src/server/books.ts");
 const { composeBookReaderInstructions } = await import("../src/agent/book-reader.ts");
 const core = await import("../src/core/index.ts");
 const { courseViews } = await import("../src/server/courses.ts");
+const { listPdfFolder, browsePlaces, BookBrowseError } = await import("../src/server/book-browse.ts");
 import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall, type AssistantMessage, type TranscriptContext } from "@earendil-works/pi-ai";
 import type { BookLookup } from "../src/agent/book-reader.ts";
 import type { BookRecord, BookThread } from "../src/core/index.ts";
@@ -124,8 +125,9 @@ describe("book input validation", () => {
 	});
 
 	it("accepts a quoted pasted path and refuses empty or malformed bodies", () => {
-		assert.deepEqual(parseBookAddInput({ path: '  "C:\\Books\\a.pdf"  ' }), { path: "C:\\Books\\a.pdf" });
-		assert.deepEqual(parseBookAddInput({ path: "/b.pdf", title: "  Real   Analysis " }), { path: "/b.pdf", title: "Real Analysis" });
+		// Over HTTP a book keeps its own copy unless told otherwise.
+		assert.deepEqual(parseBookAddInput({ path: '  "C:\\Books\\a.pdf"  ' }), { path: "C:\\Books\\a.pdf", copy: true });
+		assert.deepEqual(parseBookAddInput({ path: "/b.pdf", title: "  Real   Analysis ", copy: false }), { path: "/b.pdf", title: "Real Analysis", copy: false });
 		for (const bad of [null, {}, { path: "" }, { path: 3 }, { path: "a\0b" }, { path: "/b.pdf", title: "" }]) {
 			assert.throws(() => parseBookAddInput(bad), BookInputError);
 		}
@@ -808,7 +810,7 @@ describe("book service: courses", () => {
 			],
 		};
 		const book = (id: string, title: string, courseId: string | undefined, dueCount: number): BookSummary => ({
-			id, title, path: `C:/${id}.pdf`, addedAt: at, threadCount: 0, highlightCount: 0, entryCount: dueCount + 1, dueCount, noteCount: 0, available: true,
+			id, title, path: `C:/${id}.pdf`, addedAt: at, threadCount: 0, highlightCount: 0, entryCount: dueCount + 1, dueCount, noteCount: 0, available: true, copied: false,
 			...(courseId ? { courseId } : {}),
 		});
 		const views = courseViews(directory, [book("b1", "Lecture 10", algebra, 2), book("b2", "Lecture 2", sheets, 1), book("b3", "Stray", gone, 5), book("b4", "Unfiled", undefined, 0)]);
@@ -832,6 +834,162 @@ describe("book service: courses", () => {
 		assert.throws(() => core.parseBookUpdateInput({ courseId: "algebra" }), BookInputError);
 		assert.throws(() => core.parseBookAddInput({ path: "C:/a.pdf", courseId: "../x" }), BookInputError);
 		assert.equal(core.parseBookAddInput({ path: "C:/a.pdf", courseId: null }).courseId, undefined);
+	});
+});
+
+describe("book service: the app's own copy of the PDF", () => {
+	type Added = { book: { id: string; title: string; path: string; copied: boolean; sourcePath?: string; available: boolean }; existing: boolean };
+	const copyOf = (id: string) => path.join(TMP_DATA, "books", id, "book.pdf");
+	const bytesOf = (file: string) => new Uint8Array(fs.readFileSync(file));
+
+	it("keeps a copy beside the record, and reads it wherever the original went", async () => {
+		const { service } = setup();
+		const file = writePdf("kept.pdf", "Kept in the app.");
+		const { book } = await service.add({ path: file, copy: true }).json() as Added;
+		assert.deepEqual([book.copied, book.sourcePath, book.title], [true, file, "kept"]);
+		assert.equal(service.get(book.id)!.book.path, copyOf(book.id));
+		assert.deepEqual(bytesOf(copyOf(book.id)), bytesOf(file));
+		fs.rmSync(file);
+		assert.equal(service.list().find((entry) => entry.id === book.id)!.available, true);
+		assert.equal(service.file(book.id, new Request("http://local/file")).status, 200);
+		// Removing the book removes its copy with it.
+		assert.equal(service.remove(book.id), true);
+		assert.equal(fs.existsSync(copyOf(book.id)), false);
+	});
+
+	it("only points at the file when asked not to copy", async () => {
+		const { service } = setup();
+		const file = writePdf("pointed.pdf", "Pointed at.");
+		const { book } = await service.add({ path: file, copy: false }).json() as Added;
+		assert.deepEqual([book.copied, book.path, book.sourcePath], [false, file, undefined]);
+		assert.equal(fs.existsSync(copyOf(book.id)), false);
+		fs.rmSync(file);
+		assert.equal(service.list().find((entry) => entry.id === book.id)!.available, false);
+	});
+
+	it("recognises the same book by its origin, and a kept copy by its content", async () => {
+		const { service } = setup();
+		const file = writePdf("twice.pdf", "The same book twice.");
+		const first = await service.add({ path: file, copy: true }).json() as Added;
+		// The same file again, whatever is asked of it.
+		assert.deepEqual([(await service.add({ path: file, copy: true }).json() as Added).existing, (await service.add({ path: file, copy: false }).json() as Added).book.id], [true, first.book.id]);
+		// The same content under another name is the same book when a copy is kept…
+		const twin = path.join(TMP_DATA, "twice (1).pdf");
+		fs.copyFileSync(file, twin);
+		const again = await service.add({ path: fs.realpathSync.native(twin), copy: true }).json() as Added;
+		assert.deepEqual([again.existing, again.book.id], [true, first.book.id]);
+		// …but a file the learner only wants pointed at is its own book.
+		assert.equal((await service.add({ path: fs.realpathSync.native(twin), copy: false }).json() as Added).existing, false);
+	});
+
+	it("brings a pointed-at book into the app, and replaces a copy from a new file", async () => {
+		const { service } = setup();
+		const file = writePdf("adopted.pdf", "First edition.");
+		const { book } = await service.add({ path: file, copy: false }).json() as Added;
+		const adopted = await service.update(book.id, { copy: true }).json() as Added;
+		assert.deepEqual([adopted.book.copied, adopted.book.sourcePath], [true, file]);
+		fs.rmSync(file);
+		assert.equal(service.get(book.id)!.available, true);
+		// Locating a copied book at another file replaces the copy.
+		const second = writePdf("adopted-2.pdf", "Second edition, with one more line of text.");
+		const replaced = await service.update(book.id, { path: second }).json() as Added & { notice?: string };
+		assert.match(replaced.notice ?? "", /differs/);
+		assert.deepEqual([replaced.book.copied, replaced.book.sourcePath], [true, second]);
+		assert.deepEqual(bytesOf(copyOf(book.id)), bytesOf(second));
+		// A pointed-at book whose file is gone cannot be copied.
+		const lost = writePdf("lost.pdf", "Lost.");
+		const pointed = await service.add({ path: lost, copy: false }).json() as Added;
+		fs.rmSync(lost);
+		assert.equal(service.update(pointed.book.id, { copy: true }).status, 409);
+	});
+
+	it("receives a PDF from the browser in pieces", async () => {
+		const { service } = setup();
+		const source = bytesOf(writePdf("sent.pdf", "Sent by the browser, piece by piece."));
+		const half = Math.floor(source.length / 2);
+		const upload = { uploadId: "upload0001", name: "Lecture 3 - Rings.pdf", total: source.length };
+		const first = service.upload({ ...upload, offset: 0 }, source.subarray(0, half));
+		assert.deepEqual(await first.json(), { received: half });
+		assert.equal(service.list().some((book) => book.title === "Lecture 3 - Rings"), false);
+		const last = service.upload({ ...upload, offset: half }, source.subarray(half));
+		assert.equal(last.status, 201);
+		const { book, existing } = await last.json() as Added;
+		assert.deepEqual([existing, book.title, book.copied, book.sourcePath], [false, "Lecture 3 - Rings", true, undefined]);
+		assert.deepEqual(bytesOf(copyOf(book.id)), source);
+		assert.equal(fs.existsSync(path.join(TMP_DATA, "books", ".uploads", "upload0001.part")), false);
+		// The same file sent again is the same book.
+		const repeat = await service.upload({ uploadId: "upload0002", name: "again.pdf", offset: 0, total: source.length }, source).json() as Added;
+		assert.deepEqual([repeat.existing, repeat.book.id], [true, book.id]);
+	});
+
+	it("refuses pieces out of step, and a file that is not a PDF", async () => {
+		const { service } = setup();
+		const source = bytesOf(writePdf("steps.pdf", "Out of step."));
+		assert.equal(service.upload({ uploadId: "upload0003", name: "steps.pdf", offset: 10, total: source.length }, source.subarray(10)).status, 409);
+		assert.equal(service.upload({ uploadId: "upload0004", name: "steps.pdf", offset: 0, total: 4 }, source.subarray(0, 8)).status, 400);
+		const text = new TextEncoder().encode("just some notes, not a PDF at all");
+		const refused = service.upload({ uploadId: "upload0005", name: "notes.pdf", offset: 0, total: text.length }, text);
+		assert.equal(refused.status, 400);
+		assert.match((await refused.json() as { error: string }).error, /not a PDF/);
+		assert.equal(fs.existsSync(path.join(TMP_DATA, "books", ".uploads", "upload0005.part")), false);
+	});
+
+	it("validates the copy flag and an upload's description", () => {
+		assert.equal(core.parseBookAddInput({ path: "C:/a.pdf" }).copy, true);
+		assert.equal(core.parseBookAddInput({ path: "C:/a.pdf", copy: false }).copy, false);
+		assert.throws(() => core.parseBookAddInput({ path: "C:/a.pdf", copy: "yes" }), BookInputError);
+		assert.deepEqual(core.parseBookUpdateInput({ copy: true }), { copy: true });
+		assert.throws(() => core.parseBookUpdateInput({ copy: false }), BookInputError);
+		const query = (values: Record<string, string>) => new URLSearchParams({ id: "upload0006", name: "a.pdf", offset: "0", total: "10", ...values });
+		assert.deepEqual(core.parseBookUploadInput(query({})), { uploadId: "upload0006", name: "a.pdf", offset: 0, total: 10 });
+		const refused: Record<string, string>[] = [{ id: "../x" }, { name: " " }, { offset: "-1" }, { offset: "10" }, { total: "0" }, { total: String(core.BOOK_UPLOAD_MAX_BYTES + 1) }, { courseId: "algebra" }];
+		for (const bad of refused) {
+			assert.throws(() => core.parseBookUploadInput(query(bad)), BookInputError, JSON.stringify(bad));
+		}
+	});
+});
+
+describe("browsing the computer for a PDF", () => {
+	const root = path.join(TMP_DATA, "browse");
+	const real = (target: string) => fs.realpathSync.native(target);
+	fs.mkdirSync(path.join(root, "Lectures", "Week 1"), { recursive: true });
+	fs.mkdirSync(path.join(root, ".hidden"), { recursive: true });
+	fs.mkdirSync(path.join(root, "Private"), { recursive: true });
+	fs.mkdirSync(path.join(root, "Desktop"), { recursive: true });
+	for (const name of ["Lecture 10.pdf", "Lecture 2.PDF", "notes.txt", ".secret.pdf"]) fs.writeFileSync(path.join(root, name), "%PDF-1.4 fixture");
+	const deps = (overrides: Partial<Parameters<typeof listPdfFolder>[1]> = {}) => ({
+		// The guard of this test world: anything named Private is protected.
+		resolvePath: (input: string) => { if (/Private/.test(input)) throw new Error("Access denied"); return real(input); },
+		home: root, platform: process.platform, known: () => [path.join(real(root), "Lecture 2.PDF")], ...overrides,
+	});
+
+	it("lists a folder's subfolders and PDFs, and nothing else", () => {
+		const listing = listPdfFolder(root, deps());
+		assert.equal(listing.path, real(root));
+		assert.equal(listing.parent, path.dirname(real(root)));
+		// Hidden entries, other file types and protected folders are not offered.
+		assert.deepEqual(listing.folders.map((folder) => folder.name), ["Desktop", "Lectures"]);
+		// Slides sort by their number, whatever the case of the extension.
+		assert.deepEqual(listing.files.map((file) => file.name), ["Lecture 2.PDF", "Lecture 10.pdf"]);
+		assert.deepEqual(listing.files.map((file) => file.inLibrary), [true, false]);
+		assert.equal(listing.files[0]!.size, 16);
+		assert.equal(listing.truncated, false);
+		assert.equal(listPdfFolder(path.join(root, "Lectures"), deps()).folders[0]!.path, path.join(real(root), "Lectures", "Week 1"));
+	});
+
+	it("starts from the usual places when no folder is named", () => {
+		const listing = listPdfFolder(null, deps({ platform: "linux" }));
+		assert.deepEqual([listing.path, listing.parent, listing.folders.length, listing.files.length], [null, null, 0, 0]);
+		assert.deepEqual(listing.places.map((place) => place.name), ["Home", "Desktop", "/"]);
+		assert.ok(browsePlaces({ home: path.join(root, "nowhere"), platform: "linux" }).every((place) => place.name === "/"));
+	});
+
+	it("says why a folder cannot be listed", () => {
+		const message = (dir: string) => { try { listPdfFolder(dir, deps()); return null; } catch (err) { assert.ok(err instanceof BookBrowseError); return (err as Error).message; } };
+		assert.match(message("relative/folder")!, /full path/);
+		assert.match(message(path.join(root, "gone"))!, /no longer exists/);
+		assert.match(message(path.join(root, "notes.txt"))!, /a file, not a folder/);
+		assert.match(message(path.join(root, "Private"))!, /protected/);
 	});
 });
 

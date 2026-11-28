@@ -54,6 +54,8 @@ export { sideChats, createSideChatService, type SideChatService, type SideChatDe
 export { books, createBookService, type BookService, type BookServiceDeps, type BookStreamEvent } from "./books.ts";
 // Courses: session folders seen from the Library, with the books filed under them.
 export { getCourse, listCourses } from "./courses.ts";
+// Browsing the computer for a PDF: read-only folder listings under the learner-file guard.
+export { browseForBooks } from "./book-browse.ts";
 export { pdfjsAsset } from "./pdfjs-assets.ts";
 export { runPiTurn, piTurnResponse, type PiTurnHandle, type PiTurnSpec } from "./pi/ui-stream.ts";
 export * from "./observability.ts";

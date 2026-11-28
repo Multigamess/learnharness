@@ -4,9 +4,12 @@
  *   <data>/books/<bookId>/book.json            the record, threads included
  *   <data>/books/<bookId>/images/<sha256>.png  regions and pages asked about
  *   <data>/books/<bookId>/text.json            extracted page text (rebuildable)
+ *   <data>/books/<bookId>/book.pdf             the app's own copy of the PDF, when it keeps one
+ *   <data>/books/.uploads/<uploadId>.part      a PDF arriving from the browser, piece by piece
  *
- * Implements core/ports.ts BookStore. The PDF is never copied here: the
- * record holds its path. Idioms follow the chat store: sync fs, id-guarded
+ * Implements core/ports.ts BookStore. A book that keeps its own copy is read
+ * with the copy's CURRENT location as its path, so moving the data folder
+ * moves the library with it. Idioms follow the chat store: sync fs, id-guarded
  * names, tab-indented JSON, atomic replacement, a version stamp on every
  * write and an honest refusal to read a record stamped newer than this build.
  */
@@ -35,6 +38,15 @@ function recordFile(id: string): string {
 	return path.join(/* turbopackIgnore: true */ bookDir(id), "book.json");
 }
 
+function pdfPath(id: string): string {
+	return path.join(/* turbopackIgnore: true */ bookDir(id), "book.pdf");
+}
+
+function uploadPath(uploadId: string): string {
+	if (!/^[a-z0-9]{8,40}$/.test(uploadId)) throw new Error(`Invalid upload id: ${uploadId}`);
+	return path.join(/* turbopackIgnore: true */ booksRoot(), ".uploads", `${uploadId}.part`);
+}
+
 function imagesDir(id: string): string {
 	return path.join(/* turbopackIgnore: true */ bookDir(id), "images");
 }
@@ -54,7 +66,12 @@ function getBook(id: string): BookRecord | null {
 		return null;
 	}
 	if (record.id !== id || typeof record.path !== "string" || typeof record.title !== "string") return null;
-	return { ...(record as BookRecord), threads: Array.isArray(record.threads) ? record.threads : [] };
+	return {
+		...(record as BookRecord),
+		// A copy lives beside the record, wherever the data folder is today.
+		...(record.copied === true ? { path: pdfPath(id) } : {}),
+		threads: Array.isArray(record.threads) ? record.threads : [],
+	};
 }
 
 function saveBook(record: BookRecord): void {
@@ -87,6 +104,42 @@ export const bookStore: BookStore = {
 	deleteBook(id: string): void {
 		if (!isBookId(id)) return;
 		fs.rmSync(/* turbopackIgnore: true */ bookDir(id), { recursive: true, force: true });
+	},
+
+	pdfPath,
+	uploadPath,
+
+	importPdf(id: string, sourcePath: string): void {
+		fs.mkdirSync(bookDir(id), { recursive: true });
+		// Copied aside, then swapped in: a failed copy never leaves half a book.
+		const tmp = `${pdfPath(id)}.tmp-${crypto.randomUUID()}`;
+		try {
+			fs.copyFileSync(sourcePath, tmp);
+			fs.renameSync(tmp, pdfPath(id));
+		} catch (err) {
+			fs.rmSync(tmp, { force: true });
+			throw err;
+		}
+	},
+
+	appendUpload(uploadId: string, offset: number, bytes: Uint8Array): number {
+		const file = uploadPath(uploadId);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		if (offset === 0) fs.rmSync(file, { force: true });
+		let size = 0;
+		try { size = fs.statSync(file).size; } catch { /* the first piece */ }
+		if (size !== offset) throw new Error(`upload out of step: have ${size}, got a piece for ${offset}`);
+		fs.appendFileSync(file, bytes);
+		return size + bytes.length;
+	},
+
+	adoptUpload(uploadId: string, id: string): void {
+		fs.mkdirSync(bookDir(id), { recursive: true });
+		fs.renameSync(uploadPath(uploadId), pdfPath(id));
+	},
+
+	discardUpload(uploadId: string): void {
+		try { fs.rmSync(uploadPath(uploadId), { force: true }); } catch { /* an invalid id names no file */ }
 	},
 
 	saveImage(id, bytes, mimeType): string {

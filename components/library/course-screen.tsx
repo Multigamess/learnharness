@@ -17,6 +17,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { BookRow, failureOf, fileName } from "./library-screen";
 import { pdfPathsOf, PdfPathPicker, useDesktopPaths } from "./pick-pdf";
+import { pdfFilesOf, uploadPdf } from "./upload";
 import { t } from "@/components/i18n";
 
 const SELECT = "h-8 min-w-0 max-w-full rounded-md border border-input bg-background px-2 font-ui text-xs";
@@ -84,14 +85,14 @@ export function CourseScreen({ courseId }: { courseId: string }) {
 		await load();
 	};
 
-	const add = async (paths: string[]) => {
+	const add = async (paths: string[], copy: boolean) => {
 		if (adding || paths.length === 0) return;
 		setAdding(true);
 		setNotice(null);
 		const problems: string[] = [];
 		for (const path of paths) {
 			try {
-				const res = await fetch("/api/books", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path, courseId }) });
+				const res = await fetch("/api/books", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path, courseId, copy }) });
 				if (!res.ok) problems.push(`${fileName(path)}: ${await failureOf(res)}`);
 			} catch {
 				problems.push(`${fileName(path)}: could not be added. Check that the app is still running.`);
@@ -99,6 +100,21 @@ export function CourseScreen({ courseId }: { courseId: string }) {
 		}
 		setAdding(false);
 		if (problems.length) setNotice(problems.join(" "));
+		await load();
+	};
+
+	/** In a plain browser a dropped PDF is sent whole, and the app keeps it as the book's copy. */
+	const upload = async (files: File[]) => {
+		if (adding || files.length === 0) return;
+		setAdding(true);
+		const problems: string[] = [];
+		for (const dropped of files) {
+			setNotice(t("Copying {0} into the app…", [dropped.name]));
+			const outcome = await uploadPdf(dropped, { courseId, onProgress: (fraction) => setNotice(t("Copying {0} into the app… {1}%", [dropped.name, Math.round(fraction * 100)])) });
+			if (!outcome.ok) problems.push(`${dropped.name}: ${outcome.error}`);
+		}
+		setAdding(false);
+		setNotice(problems.length ? problems.join(" ") : null);
 		await load();
 	};
 
@@ -134,10 +150,17 @@ export function CourseScreen({ courseId }: { courseId: string }) {
 				event.stopPropagation();
 				depth.current = 0;
 				setDragging(false);
-				if (!desktop) { setNotice(t("Dropping files works in the desktop app. Here, paste the PDF's full path instead.")); return; }
+				if (!desktop) {
+					const files = pdfFilesOf(event.dataTransfer.files);
+					if (files.length === 0) { setNotice(t("No PDF files were found in what you dropped.")); return; }
+					void upload(files);
+					return;
+				}
 				const paths = pdfPathsOf(Array.from(event.dataTransfer.files));
 				if (paths.length === 0) { setNotice(t("No PDF files were found in what you dropped.")); return; }
-				void add(paths);
+				let copy = true;
+				try { copy = window.localStorage.getItem("lh-library-keep-copy") !== "no"; } catch { /* the default stands */ }
+				void add(paths, copy);
 			}}>
 			<TopBar>
 				<Link href="/library" className="shrink-0 font-ui text-xs text-muted-foreground hover:text-foreground">{t("Library")}</Link>
@@ -183,10 +206,10 @@ export function CourseScreen({ courseId }: { courseId: string }) {
 						<section aria-label={t("Material")} className="flex flex-col">
 							<div className="flex flex-col gap-2 border-b border-border px-5 py-4">
 								<h2 className="font-ui text-xs uppercase tracking-wider text-muted-foreground">{t("Material · {0}", [detail.books.length])}</h2>
-								<PdfPathPicker multiple action={t("Add")} busy={adding} onPaths={(paths) => void add(paths)} />
+								<PdfPathPicker multiple copyOption action={t("Add")} busy={adding} onPaths={(paths, copy) => void add(paths, copy)} />
 								<p className="font-ui text-xs text-muted-foreground">
-									{t("The textbook, the lecture slides, problem sheets: any PDF. Several can be added at once; each stays where it is on your computer.")}
-									{desktop ? t(" You can also drop PDFs here.") : ""}
+									{t("The textbook, the lecture slides, problem sheets: any PDF. Several can be added at once.")}
+									{t(" You can also drop PDFs here.")}
 								</p>
 								{elsewhere.length > 0 && (
 									<select aria-label={t("File a book from the library under this course")} value="" className={`${SELECT} self-start`}
@@ -228,7 +251,7 @@ export function CourseScreen({ courseId }: { courseId: string }) {
 					<div className="pointer-events-none absolute inset-2 z-50 flex items-center justify-center rounded-xl border-2 border-dashed border-primary bg-background/85 p-6 text-center backdrop-blur-sm">
 						<div className="flex max-w-md flex-col items-center gap-3">
 							<FileSymlinkIcon className="size-8 text-primary" aria-hidden="true" />
-							<span className="font-ui text-sm">{desktop ? t("Drop PDFs to add them to this course") : t("Dropping files works in the desktop app")}</span>
+							<span className="font-ui text-sm">{t("Drop PDFs to add them to this course")}</span>
 						</div>
 					</div>
 				)}
