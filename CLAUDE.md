@@ -16,7 +16,7 @@ What the fork adds is the **Library**: read a PDF in the app, select a region of
 
 - **Build first, adjust after.** Their words: "Try to build the app, and we adjust after." Ask only the few decisions that are expensive to undo, state the defaults you chose, build, and show it running. Do not run a long design interview.
 - **Reply in the language of their latest message** (French or English). Code, comments and docs stay in English. Interface text is written in English in the code and wrapped in `t()`; its French goes in `src/core/i18n/fr.ts` (see "Interface language" below).
-- **Nothing is committed yet, by design.** Commit or push only when asked. If asked while on `main`, branch first.
+- **Commit or push only when asked.** On 2026-11-28 they had the work committed and pushed straight to `main` of their fork ("tu peux faire sur main de mon fork"). That covered that commit; ask again where the next one should go.
 - **Show it running.** They watch and use the browser tab while you test: they scroll, click and rate things. Do not read their actions as app bugs, and do not leave hacks or test state in a tab.
 - **Real model calls spend their Claude subscription quota.** The model slots use the Claude Code provider (Strong: opus, Cheap: haiku, Vision: sonnet). Keep real test calls to one or two per feature; use the faux provider in tests.
 - **Secrets:** never type, read or repeat API keys or passwords; never read `auth.json` or `*-credentials.json`. If they paste a key in chat, do not use or repeat it, and tell them to revoke it. They enter keys themselves in Settings.
@@ -123,7 +123,7 @@ Guide: `docs/i18n.md`. The owner asked on 2026-11-28 for a French/English switch
 
 ## Current state
 
-- Everything above is uncommitted on `main` (8 modified upstream files, the rest new).
+- Everything above is committed and pushed to `origin/main` (commit `fbf3748`, 2026-11-28). The fork's `main` is one feature commit ahead of the upstream commit it started from.
 - Typecheck and lint are clean; `tests/books.test.ts` passes 49 of 49 and `tests/i18n.test.ts` 11 of 11.
 - The owner's settings record is set to French (switched during the browser check on 2026-11-28).
 - Checked in the browser with real model calls on `sample-book`: Save, Recall, verdict, rating; a note with text and a picture; a teaser on a selection; creating a course and filing a book under it.
