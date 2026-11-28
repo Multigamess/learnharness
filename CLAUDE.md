@@ -27,6 +27,7 @@ What the fork adds is the **Library**: read a PDF in the app, select a region of
 | --- | --- |
 | Setup after checkout | `npm ci`, then `npm run plugins:setup` (without it `tsc` reports about a hundred plugin errors) |
 | Run | `npm run dev`, then http://localhost:3000 |
+| Desktop window (Electron, works on Windows) | `npm run desktop:dev`; closing the window stops the server. If npm blocked Electron's install script, first run `node node_modules/electron/install.js`. `desktop:dist` still builds for Mac only. |
 | Typecheck | `npx tsc --noEmit` (about 35 s) |
 | Lint | `npx eslint <paths>` |
 | Book tests | From Git Bash: `LH_DATA_DIR=<scratch>/test-data LH_AUTH_FILE=<scratch>/test-auth.json npx tsx --test "tests/books.test.ts"` |
@@ -128,7 +129,8 @@ Guide: `docs/i18n.md`. The owner asked on 2026-11-28 for a French/English switch
 
 ## Current state
 
-- Everything above is committed and pushed to `origin/main` (commit `fbf3748`, 2026-11-28). The fork's `main` is one feature commit ahead of the upstream commit it started from.
+- Everything above is committed on `main`. Pushed to `origin/main` up to commit `74bebe7`; the two commits after it (Windows desktop shell, new logo) are not pushed yet.
+- **Logo (owner's choice, 2026-11-28):** option E of eight proposals, a small white knowledge graph (four nodes) on a blue squircle, iOS style. Source `build/icon-flat.svg` (plus `build/icon-small.svg` for 24 px and below), rendered to `build/icon.ico` and `build/icon.png` by `node scripts/make-icons.mjs`; browser tab icon `app/icon.svg`; one-colour sidebar mark `components/lh-mark.tsx`. The Mac icon (`build/icon.icon`, `build/icon.icns`) still holds upstream's logo: rebuilding it needs Apple's tools.
 - Typecheck and lint are clean; `tests/books.test.ts` passes 49 of 49 and `tests/i18n.test.ts` 11 of 11.
 - The owner's settings record is set to French (switched during the browser check on 2026-11-28).
 - Checked in the browser with real model calls on `sample-book`: Save, Recall, verdict, rating; a note with text and a picture; a teaser on a selection; creating a course and filing a book under it.

@@ -342,6 +342,12 @@ function createWindow(url, beforeLoad) {
 				titleBarOverlay: chromeColors(appearance),
 				// Keep the custom bar alone; Alt reveals the native menu.
 				autoHideMenuBar: true,
+				// Dev shell only: a packaged build carries its icon in the
+				// executable (build/ is not shipped); without this the dev
+				// window shows Electron's default icon.
+				...(process.env.LH_DEV_URL && fs.existsSync(path.join(__dirname, "..", "build", "icon.png"))
+					? { icon: path.join(__dirname, "..", "build", "icon.png") }
+					: {}),
 			}),
 		webPreferences: {
 			contextIsolation: true,

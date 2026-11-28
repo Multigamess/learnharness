@@ -1,6 +1,8 @@
 // Regenerate the Windows/Linux icon set from the flat design source
-// (build/icon-flat.svg — the owner's Affinity export, rounded squircle
-// with baked transparency, owner ruling 2026-10-13).
+// (build/icon-flat.svg — the fork's logo, 2026-11-28: a small white
+// knowledge graph on a blue squircle, iOS style, with baked transparency).
+// Sizes of 24px and below render build/icon-small.svg instead: the same
+// graph with bigger nodes and thicker edges.
 //
 //   build/icon.ico  — Windows (.ico with 16/24/32/48/64/128/256 PNG entries)
 //   build/icon.png  — Linux (512×512; AppImage/deb/desktop entry)
@@ -21,8 +23,9 @@ import { fileURLToPath } from "node:url";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const svg = readFileSync(path.join(root, "build", "icon-flat.svg"), "utf8");
+const smallSvg = readFileSync(path.join(root, "build", "icon-small.svg"), "utf8");
 
-const render = (size) => new Resvg(svg, { fitTo: { mode: "width", value: size } }).render(size, size).asPng();
+const render = (size) => new Resvg(size <= 24 ? smallSvg : svg,{ fitTo: { mode: "width", value: size } }).render(size, size).asPng();
 
 // ---- build/icon.ico: ICONDIR + PNG entries ------------------------------
 const ICO_SIZES = [16, 24, 32, 48, 64, 128, 256];
