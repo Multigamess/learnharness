@@ -94,6 +94,8 @@ Touch points in upstream files (expect merge work when pulling upstream): `compo
 - **Notes:** a remark pinned to a region: Markdown with LaTeX, saved as typed (the reader owns the debounce), plus pasted, dropped or picked pictures re-encoded in the browser. Never sent to a model. An empty note is discarded on leaving it.
 - **Courses:** the Library lists the top-level session folders as courses; a course page shows its PDFs and its sessions. Creating, renaming and filing sessions go through the existing `POST /api/graph/sources`; books carry `courseId`.
 
+- **Dictation in the reader:** the panel's `Composer` (questions, follow-ups, explanations, recalls, teaser answers) carries upstream's `DictationBar`, through `useDictation` with an explicit destination. It needs a Deepgram key. I only saw the bar idle; on 2026-11-28 the owner then set up Deepgram and reported that dictation works ("j'ai utilisé deepgram c'est bon"), without saying in which window. Never click it in browser automation: it asks for the microphone permission.
+
 Thread modes: absent (ask), `"explain"`, `"recall"` (with `entryId`), `"teaser"`. Asks stream as NDJSON events: `thread | text | activity | done | error`. Answers are server-owned runs and continue if the page is left.
 
 ### Data

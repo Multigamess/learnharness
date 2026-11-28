@@ -6,7 +6,7 @@
  * region just selected. Answers render through the app's markdown pipeline,
  * so formulas typeset exactly as they do in a lesson.
  */
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowLeftIcon, ChevronDownIcon, ChevronRightIcon, CornerDownLeftIcon, EyeIcon, ImagePlusIcon, PencilIcon, SquareIcon, Trash2Icon, XIcon } from "lucide-react";
 import {
 	BOOK_ENTRY_KINDS, BOOK_NOTE_MAX_CHARS, BOOK_NOTE_MAX_IMAGES, BOOK_QUESTION_MAX_CHARS, BOOK_TEASER_REQUEST, bookEntryName, isEntryDue, isModelsRefusal, isProviderKeyRefusal,
@@ -18,6 +18,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useSettingsDialog } from "@/components/settings/settings-dialog";
+import { DictationBar, joinDictation, useDictation } from "@/components/dictation";
+import { claimPluginInputFocus } from "@/components/plugin-input-focus";
 import { imageInputFromFile } from "./images";
 import type { BookThreads } from "./use-book-threads";
 import { currentLocale, t, tn } from "@/components/i18n";
@@ -98,25 +100,48 @@ function Composer({ placeholder, answering, onSend, onStop, onEscape, starters, 
 	focusKey: string | number;
 }) {
 	const [text, setText] = useState("");
+	// The field's text, readable the instant it changes: spoken words arrive outside a render,
+	// and a send must see them without waiting for one.
+	const latest = useRef("");
+	const write = useCallback((next: string) => { latest.current = next; setText(next); }, []);
 	const [sending, setSending] = useState(false);
 	const input = useRef<HTMLTextAreaElement>(null);
+	const root = useRef<HTMLDivElement>(null);
 	useEffect(() => { input.current?.focus({ preventScroll: true }); }, [focusKey]);
+
+	// Dictation: the app's shared recorder, with this field as its destination and no other.
+	const append = useCallback((spoken: string) => write(joinDictation(latest.current, spoken).slice(0, BOOK_QUESTION_MAX_CHARS)), [write]);
+	const dictation = useDictation({ append, destination: "explicit", disabled: answering });
+	const dictationRef = useRef(dictation);
+	dictationRef.current = dictation;
+	// The dictation shortcut works while the focus is anywhere in this composer.
+	useEffect(() => {
+		const element = root.current;
+		if (!element) return;
+		return claimPluginInputFocus(element, { toggleDictation: () => dictationRef.current.toggle() });
+	}, []);
+
 	const submit = async () => {
-		const sent = text.trim();
-		if (!sent || sending || answering) return;
+		if (sending || answering) return;
+		// Words still on their way land in the field before it is read; a cancelled dictation sends nothing.
+		if (dictation.active) {
+			try { await dictation.finish(); } catch { return; }
+		}
+		const sent = latest.current.trim();
+		if (!sent) return;
 		setSending(true);
 		try {
-			if (await onSend(sent)) setText((current) => current.trim() === sent ? "" : current);
+			if (await onSend(sent) && latest.current.trim() === sent) write("");
 		} finally {
 			setSending(false);
 		}
 	};
 	return (
-		<div className="flex flex-col gap-1.5">
+		<div ref={root} className="flex flex-col gap-1.5">
 			{starters && !text && (
 				<div className="flex flex-wrap gap-1.5">
 					{starters.map((starter) => (
-						<button key={starter} type="button" onClick={() => { setText(t(starter)); input.current?.focus(); }}
+						<button key={starter} type="button" onClick={() => { write(t(starter)); input.current?.focus(); }}
 							className="cursor-pointer rounded-full border border-border px-2.5 py-1 font-ui text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
 							{t(starter)}
 						</button>
@@ -127,18 +152,23 @@ function Composer({ placeholder, answering, onSend, onStop, onEscape, starters, 
 				<div className="relative min-w-0 flex-1 rounded-[10px] border bg-card focus-within:border-primary/50">
 					<Textarea ref={input} aria-label={t("Question")} data-testid="reader-question-input" rows={1} value={text} maxLength={BOOK_QUESTION_MAX_CHARS} placeholder={placeholder}
 						className="max-h-48 min-h-9 resize-none border-0 bg-transparent font-prose text-sm shadow-none focus-visible:ring-0 dark:bg-transparent"
-						onChange={(event) => setText(event.target.value)}
+						onChange={(event) => write(event.target.value)}
 						onKeyDown={(event) => {
 							if (event.nativeEvent.isComposing) return;
 							if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); event.stopPropagation(); void submit(); }
+							// Escape first cancels a dictation in progress; only then does it leave the view.
+							else if (event.key === "Escape" && dictation.active) { event.preventDefault(); event.stopPropagation(); dictation.cancel(); }
 							else if (event.key === "Escape" && onEscape) { event.preventDefault(); event.stopPropagation(); onEscape(); }
 						}} />
 				</div>
 				<button type="button" data-testid="reader-question-send" aria-label={answering ? t("Stop answer") : t("Send question")}
-					disabled={!answering && (!text.trim() || sending)} onClick={answering ? onStop : () => void submit()}
+					disabled={!answering && ((!text.trim() && !dictation.active) || sending)} onClick={answering ? onStop : () => void submit()}
 					className={`flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-[10px] transition-colors disabled:cursor-default ${answering ? "bg-secondary text-foreground hover:bg-accent" : "bg-primary text-primary-foreground hover:opacity-90 disabled:opacity-40"}`}>
 					{answering ? <SquareIcon aria-hidden="true" className="size-4" /> : <CornerDownLeftIcon aria-hidden="true" className="size-5" />}
 				</button>
+			</div>
+			<div data-testid="reader-dictation" className="flex min-w-0">
+				<DictationBar dictation={dictation} disabled={answering} />
 			</div>
 		</div>
 	);

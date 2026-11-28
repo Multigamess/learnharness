@@ -48,6 +48,8 @@ The model can also **consult the rest of the book** before it answers: search it
 
 Search matches literal text, so it cannot find formulas, and a scanned book has no text to search; the model can still look at pages. The book's text is extracted once per file version and kept in `books/<id>/text.json`. When the PDF is no longer at its path the model answers from the page alone and is told to say what it is assuming.
 
+Every field where you write to the companion (a question, a follow-up, your explanation, a statement from memory, an answer to a teaser) has a **Dictate** bar under it. It is the app's own dictation: it needs a Deepgram key (Settings → Providers) and uses the dictation language chosen in Settings. Spoken words are added to what is already typed; sending while still dictating waits for the last words; Escape cancels the dictation without leaving the view; the dictation shortcut works while the focus is in the field. Notes have no dictation.
+
 Answers use the **Strong** model slot, which must accept images. Region and page images, the nearby text and your questions are sent to that model's provider. Answers continue if you leave the page; **Stop** keeps the partial reply.
 
 ## The theorem bank
