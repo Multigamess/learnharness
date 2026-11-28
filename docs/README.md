@@ -3,6 +3,8 @@
 ## User guides
 
 - [Getting started](getting-started.md) — connections, models, sessions, dictation, files, and notes imports.
+- [Library](library.md) — read PDFs in the app, ask about a region of a page, and highlight.
+- [Interface language](i18n.md) — English or French, what is translated so far, and how to translate one more screen.
 - [Keyboard shortcuts](keyboard.md) — defaults, rebinding, and navigation.
 - [Claude Code](claude-code.md) — use an installed CLI and troubleshoot its connection.
 - [Custom and local models](custom-providers.md) — configure an OpenAI-compatible endpoint.

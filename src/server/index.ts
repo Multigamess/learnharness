@@ -50,6 +50,11 @@ export * from "./turn-runs.ts";
 export * from "./dismissal-park.ts";
 export * from "./compaction.ts";
 export { sideChats, createSideChatService, type SideChatService, type SideChatDeps, type SideStreamEvent } from "./side-chat.ts";
+// The library (books wave): books by path, the PDF byte route, pinned threads.
+export { books, createBookService, type BookService, type BookServiceDeps, type BookStreamEvent } from "./books.ts";
+// Courses: session folders seen from the Library, with the books filed under them.
+export { getCourse, listCourses } from "./courses.ts";
+export { pdfjsAsset } from "./pdfjs-assets.ts";
 export { runPiTurn, piTurnResponse, type PiTurnHandle, type PiTurnSpec } from "./pi/ui-stream.ts";
 export * from "./observability.ts";
 export { abortPluginWorkerActivity } from "./plugin-worker-activity.ts";

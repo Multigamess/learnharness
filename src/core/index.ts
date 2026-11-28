@@ -102,6 +102,11 @@ export * from "./session-markdown.ts";
 // side-chat.ts (shared side conversations): ask-input validation,
 // thread lookup and the side model's lesson document. Pure, browser-safe.
 export * from "./side-chat.ts";
+// books.ts (books wave): the library's record shapes, ask-input validation
+// and byte-range parsing. Pure, browser-safe.
+export * from "./books.ts";
+// i18n.ts (i18n wave): the interface languages and the pure translate/format functions.
+export * from "./i18n.ts";
 export * from "./plugins.ts";
 export * from "./plugin-questions.ts";
 export * from "./plugin-problems.ts";

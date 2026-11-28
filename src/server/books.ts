@@ -1,0 +1,736 @@
+/**
+ * The LIBRARY service (books wave): books referenced by path, the PDF byte
+ * route the in-app reader loads from, and the pinned question threads.
+ *
+ * A thread's answer is a server-owned run, the side-question lifecycle:
+ * the ask response streams NDJSON, closing or reloading the view detaches
+ * without stopping the call, Stop keeps the partial reply, and the settled
+ * answer is saved to the book record. One run per thread; different threads
+ * answer independently.
+ *
+ * Nothing here copies the PDF. Paths pass the learner-file guard (sensitive
+ * locations refused, optional allowed-folder policy honored) and must begin
+ * with a PDF header.
+ */
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { createHash } from "node:crypto";
+import { Readable } from "node:stream";
+import type { BookStore } from "../core/ports.ts";
+import {
+	BOOK_ENTRY_FIRST_INTERVAL_DAYS, BOOK_FINGERPRINT_BYTES, bookContextBlock, bookEntryName, bookThreadAwaitsAnswer, bookThreadPreamble, bookTitleFromPath, CURRENT_BOOK_VERSION,
+	isBookEntryId, isEntryDue, newBookEntryId, nextEntrySchedule, sanitizeBookEntryDescription,
+	BOOK_NOTE_MAX_IMAGES, isBookNoteId, newBookNoteId, type BookNote, type BookNoteUpdate, type BookRegion,
+	type BookEntry, type BookEntryInput, type BookEntryRating, type BookEntryUpdate,
+	isBookHighlightId, isBookId, isBookImageId, isBookThreadId, newBookHighlightId, newBookId, newBookMessageId, newBookThreadId, parseByteRange,
+	type BookAddInput, type BookAskInput, type BookDetail, type BookFingerprint, type BookHighlight, type BookHighlightColor,
+	type BookHighlightInput, type BookImageInput, type BookRecord,
+	type BookSummary, type BookThread, type BookThreadMessage, type BookUpdateInput,
+} from "../core/books.ts";
+import { resolveSlot } from "../core/settings-resolution.ts";
+import type { Locale } from "../core/i18n.ts";
+import { modelsNotConfigured, providerKeyMissing as providerKeyMissingEnvelope } from "../core/settings.ts";
+import { composeBookReaderInstructions, describeBookEntry, streamBookAnswer, type BookLookup, type BookModelImage, type BookModelTurn } from "../agent/book-reader.ts";
+import { bookPageTexts, createBookLookup } from "./book-lookup.ts";
+import { detectSupportedImageMimeType, processImage } from "../agent/image-processing/index.ts";
+import { piEngineForSpec, type PiEngine } from "../agent/models.ts";
+import { isSubscriptionProvider } from "../agent/subscription-connections.ts";
+import { resolveSourcePath } from "../agent/tools/fs-shared.ts";
+import { effectiveSettings, stores } from "./stores.ts";
+import { providerKeyPresent } from "./keys.ts";
+import { refreshConnectionCatalog } from "./model-catalog.ts";
+
+export type BookStreamEvent =
+	| { type: "thread"; thread: BookThread }
+	| { type: "text"; text: string }
+	/** The companion is consulting the rest of the book ("Reading page 12"). */
+	| { type: "activity"; text: string }
+	| { type: "done"; thread: BookThread }
+	| { type: "error"; error: string };
+
+export interface BookServiceDeps {
+	bookStore: BookStore;
+	engineFor: () => Promise<PiEngine | Response>;
+	/** `lookup`: the companion can consult the rest of the book on this call. */
+	instructions: (lookup: boolean) => string;
+	/** The rest of the book for the companion; null = answer from the page alone.
+	 *  Defaults to the PDF at the book's saved path. */
+	lookupFor?: (book: BookRecord, engine: PiEngine) => Promise<BookLookup | null>;
+	/** Read a saved region and describe it (kind, label, title, statement). The
+	 *  result is validated before use; a throw just leaves the entry untitled. */
+	describeEntry?: (engine: PiEngine, image: { data: string; mimeType: string }) => Promise<unknown>;
+	/** Checked canonical location for a learner-supplied path; throws to refuse. */
+	resolvePath?: (input: string) => string;
+	/** The interface language, for what the model writes with no words of the learner's to follow. */
+	locale?: () => Locale;
+}
+
+interface BookRun {
+	controller: AbortController;
+	text: string;
+	answerId: string;
+	operationId?: string;
+	listeners: Set<(event: BookStreamEvent) => void>;
+	settled: Promise<void>;
+}
+
+export interface BookService {
+	list(): BookSummary[];
+	get(id: string): BookDetail | null;
+	add(input: BookAddInput): Response;
+	update(id: string, input: BookUpdateInput): Response;
+	remove(id: string): boolean;
+	file(id: string, request: Request): Response;
+	image(id: string, imageId: string): Response;
+	ask(id: string, input: BookAskInput): Promise<Response>;
+	stop(id: string, threadId: string): boolean;
+	deleteThread(id: string, threadId: string): Response;
+	addHighlight(id: string, input: BookHighlightInput): Response;
+	updateHighlight(id: string, highlightId: string, color: BookHighlightColor): Response;
+	deleteHighlight(id: string, highlightId: string): Response;
+	/** Save a region to the theorem bank; the model titles and transcribes it when it can. */
+	addEntry(id: string, input: BookEntryInput): Promise<Response>;
+	updateEntry(id: string, entryId: string, input: BookEntryUpdate): Response;
+	deleteEntry(id: string, entryId: string): Response;
+	/** Record the learner's verdict on a recall and reschedule the entry. */
+	reviewEntry(id: string, entryId: string, review: { rating: BookEntryRating; threadId?: string }): Response;
+	/** Pin a new, empty remark to a region. */
+	addNote(id: string, input: { page: number; region: BookRegion }): Response;
+	updateNote(id: string, noteId: string, input: BookNoteUpdate): Response;
+	deleteNote(id: string, noteId: string): Response;
+	/** Resolves when the thread's current answer, if any, has been saved. */
+	settled(id: string, threadId: string): Promise<void>;
+}
+
+const encoder = new TextEncoder();
+const runKey = (bookId: string, threadId: string) => `${bookId}\u0000${threadId}`;
+const error = (message: string, status: number) => Response.json({ error: message }, { status });
+
+/** A PDF may carry junk before its header, but the header must appear in
+ *  the first 1024 bytes (the tolerance viewers have always applied). */
+function hasPdfHeader(head: Uint8Array): boolean {
+	return Buffer.from(head.subarray(0, 1024)).includes("%PDF-");
+}
+
+function readHead(file: string): Uint8Array {
+	const fd = fs.openSync(file, "r");
+	try {
+		const buffer = Buffer.alloc(BOOK_FINGERPRINT_BYTES);
+		const read = fs.readSync(fd, buffer, 0, buffer.length, 0);
+		return new Uint8Array(buffer.subarray(0, read));
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+class BookPathError extends Error {}
+
+/** Guard, stat and fingerprint a learner-supplied PDF path. */
+function inspectPdf(input: string, resolvePath: (input: string) => string): { path: string; fingerprint: BookFingerprint } {
+	if (!path.isAbsolute(input)) throw new BookPathError("Give the PDF's full path, starting from the drive or root folder.");
+	let resolved: string;
+	try {
+		resolved = resolvePath(input);
+	} catch (err) {
+		// The guard's refusals explain themselves; a bare filesystem error does not.
+		const code = (err as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") throw new BookPathError("No file was found at that path.");
+		throw new BookPathError(err instanceof Error && !code ? err.message : "This location cannot be opened.");
+	}
+	let stat: fs.Stats;
+	try {
+		stat = fs.statSync(resolved);
+	} catch {
+		throw new BookPathError("No file was found at that path.");
+	}
+	if (!stat.isFile()) throw new BookPathError("That path is a folder, not a PDF file.");
+	if (stat.size === 0) throw new BookPathError("That file is empty.");
+	let head: Uint8Array;
+	try {
+		head = readHead(resolved);
+	} catch {
+		throw new BookPathError("The file could not be read.");
+	}
+	if (!hasPdfHeader(head)) throw new BookPathError("That file is not a PDF.");
+	return { path: resolved, fingerprint: { size: stat.size, head: createHash("sha256").update(head).digest("hex") } };
+}
+
+/** The PDF at the book's saved location, while that location is still the
+ *  file's own canonical path. A path that now resolves somewhere else (a link
+ *  swapped in after the book was added) counts as missing: pointing the book
+ *  at a file again re-runs the learner-file guard. */
+function locatePdf(book: BookRecord): fs.Stats | null {
+	try {
+		if (!samePath(fs.realpathSync.native(book.path), book.path)) return null;
+		const stat = fs.statSync(book.path);
+		return stat.isFile() ? stat : null;
+	} catch {
+		return null;
+	}
+}
+
+function isAvailable(book: BookRecord): boolean {
+	return locatePdf(book) !== null;
+}
+
+function samePath(a: string, b: string): boolean {
+	return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function summarize(book: BookRecord): BookSummary {
+	// A recall belongs to its bank entry, not to the questions, unless that entry is gone.
+	const questions = book.threads.filter((thread) => thread.mode !== "recall" || !(book.entries ?? []).some((entry) => entry.id === thread.entryId));
+	return {
+		id: book.id, title: book.title, path: book.path, addedAt: book.addedAt, threadCount: questions.length,
+		highlightCount: book.highlights?.length ?? 0, available: isAvailable(book),
+		entryCount: book.entries?.length ?? 0, dueCount: (book.entries ?? []).filter((entry) => isEntryDue(entry, new Date())).length,
+		noteCount: book.notes?.length ?? 0,
+		...(book.courseId !== undefined ? { courseId: book.courseId } : {}),
+		...(book.pageCount !== undefined ? { pageCount: book.pageCount } : {}),
+		...(book.lastPage !== undefined ? { lastPage: book.lastPage } : {}),
+		...(book.openedAt !== undefined ? { openedAt: book.openedAt } : {}),
+	};
+}
+
+/** Decode and verify a captured image: the bytes must be what they claim. */
+function decodeImage(image: BookImageInput): Uint8Array | null {
+	const bytes = Buffer.from(image.data, "base64");
+	if (!bytes.length || bytes.toString("base64") !== image.data) return null;
+	const png = bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+	const detected = detectSupportedImageMimeType(bytes) ?? (png ? "image/png" : null);
+	return detected === image.mimeType ? new Uint8Array(bytes) : null;
+}
+
+function referencedImages(book: BookRecord): Set<string> {
+	const keep = new Set<string>();
+	for (const item of [...book.threads, ...(book.entries ?? [])]) {
+		keep.add(item.cropImage);
+		if (item.pageImage) keep.add(item.pageImage);
+	}
+	for (const note of book.notes ?? []) for (const image of note.images) keep.add(image);
+	return keep;
+}
+
+export function createBookService(deps: BookServiceDeps): BookService {
+	const store = deps.bookStore;
+	const resolvePath = deps.resolvePath ?? ((input: string) => resolveSourcePath(input));
+	const runs = new Map<string, BookRun>();
+	const lookupFor = deps.lookupFor ?? (async (book: BookRecord, engine: PiEngine): Promise<BookLookup | null> => {
+		if (!locatePdf(book)) return null;
+		// The reader reports the page count when it opens the book; otherwise count from the text.
+		let pageCount = book.pageCount;
+		if (pageCount === undefined) {
+			const pages = await bookPageTexts(book, store);
+			if (!Array.isArray(pages)) return null;
+			pageCount = pages.length;
+		}
+		return createBookLookup(book, store, engine, pageCount);
+	});
+
+	function list(): BookSummary[] {
+		return store.listBooks().map(summarize)
+			.sort((a, b) => (b.openedAt ?? b.addedAt).localeCompare(a.openedAt ?? a.addedAt));
+	}
+
+	function get(id: string): BookDetail | null {
+		const book = store.getBook(id);
+		if (!book) return null;
+		const answering: Record<string, string> = {};
+		for (const thread of book.threads) {
+			const run = runs.get(runKey(id, thread.id));
+			if (run) answering[thread.id] = run.text;
+		}
+		return { book, available: isAvailable(book), answering };
+	}
+
+	function add(input: BookAddInput): Response {
+		let inspected: ReturnType<typeof inspectPdf>;
+		try {
+			inspected = inspectPdf(input.path, resolvePath);
+		} catch (err) {
+			if (err instanceof BookPathError) return error(err.message, 400);
+			throw err;
+		}
+		// The same file added twice is the same book.
+		const existing = store.listBooks().find((book) => samePath(book.path, inspected.path));
+		if (existing) {
+			// Added from a course page: a book already in the library is filed there.
+			const filed = input.courseId !== undefined && existing.courseId !== input.courseId
+				? store.updateBook(existing.id, (book) => ({ ...book, courseId: input.courseId })) ?? existing
+				: existing;
+			return Response.json({ book: summarize(filed), existing: true });
+		}
+		const book: BookRecord = {
+			version: CURRENT_BOOK_VERSION, id: newBookId(), title: input.title ?? bookTitleFromPath(inspected.path),
+			path: inspected.path, fingerprint: inspected.fingerprint, addedAt: new Date().toISOString(), threads: [],
+			...(input.courseId !== undefined ? { courseId: input.courseId } : {}),
+		};
+		store.saveBook(book);
+		return Response.json({ book: summarize(book), existing: false }, { status: 201 });
+	}
+
+	function update(id: string, input: BookUpdateInput): Response {
+		const current = store.getBook(id);
+		if (!current) return error("Unknown book", 404);
+		let relocated: ReturnType<typeof inspectPdf> | undefined;
+		if (input.path !== undefined) {
+			try {
+				relocated = inspectPdf(input.path, resolvePath);
+			} catch (err) {
+				if (err instanceof BookPathError) return error(err.message, 400);
+				throw err;
+			}
+		}
+		const different = relocated !== undefined && (relocated.fingerprint.size !== current.fingerprint.size || relocated.fingerprint.head !== current.fingerprint.head);
+		const saved = store.updateBook(id, (current) => {
+			// null takes the book out of its course: the key goes, it is not stored as null.
+			const { courseId: filedUnder, ...rest } = current;
+			const book: BookRecord = input.courseId === undefined ? current : input.courseId === null ? rest : { ...rest, courseId: input.courseId };
+			void filedUnder;
+			return {
+			...book,
+			...(input.title !== undefined ? { title: input.title } : {}),
+			...(relocated ? { path: relocated.path, fingerprint: relocated.fingerprint } : {}),
+			...(input.lastPage !== undefined ? { lastPage: input.lastPage } : {}),
+			...(input.pageCount !== undefined ? { pageCount: input.pageCount } : {}),
+			...(input.opened ? { openedAt: new Date().toISOString() } : {}),
+			};
+		});
+		if (!saved) return error("Unknown book", 404);
+		return Response.json({
+			book: summarize(saved),
+			...(different ? { notice: "This file differs from the one originally added. Saved threads may no longer line up with its pages." } : {}),
+		});
+	}
+
+	function remove(id: string): boolean {
+		if (!store.getBook(id)) return false;
+		for (const [key, run] of runs) if (key.startsWith(`${id}\u0000`)) run.controller.abort();
+		store.deleteBook(id);
+		return true;
+	}
+
+	function file(id: string, request: Request): Response {
+		const book = store.getBook(id);
+		if (!book) return error("Unknown book", 404);
+		const stat = locatePdf(book);
+		if (!stat) return error("The PDF is no longer at its saved location.", 404);
+		const headers = new Headers({
+			"Content-Type": "application/pdf",
+			"Accept-Ranges": "bytes",
+			"Cache-Control": "private, no-store",
+		});
+		const range = parseByteRange(request.headers.get("range"), stat.size);
+		if (range.kind === "unsatisfiable") {
+			headers.set("Content-Range", `bytes */${stat.size}`);
+			return new Response(null, { status: 416, headers });
+		}
+		const start = range.kind === "partial" ? range.start : 0;
+		const end = range.kind === "partial" ? range.end : stat.size - 1;
+		// Next strips Content-Length from route responses, so the reader takes the
+		// file's size from Content-Range and asks for every byte it needs by range.
+		headers.set("Content-Length", String(end - start + 1));
+		if (range.kind === "partial") headers.set("Content-Range", `bytes ${start}-${end}/${stat.size}`);
+		const status = range.kind === "partial" ? 206 : 200;
+		if (request.method.toUpperCase() === "HEAD") return new Response(null, { status, headers });
+		const stream = fs.createReadStream(book.path, { start, end });
+		// A view that goes away mid-read cancels the web stream, which destroys the file stream.
+		return new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array>, { status, headers });
+	}
+
+	function image(id: string, imageId: string): Response {
+		if (!isBookId(id) || !isBookImageId(imageId)) return error("Not found", 404);
+		const stored = store.readImage(id, imageId);
+		if (!stored) return error("Not found", 404);
+		// Content-addressed: the bytes behind an id never change.
+		return new Response(Buffer.from(stored.bytes), { headers: { "Content-Type": stored.mimeType, "Cache-Control": "private, max-age=31536000, immutable" } });
+	}
+
+	function responseFor(bookId: string, thread: BookThread, run?: BookRun): Response {
+		let detach = () => {};
+		const body = new ReadableStream<Uint8Array>({
+			start(stream) {
+				let closed = false;
+				const write = (event: BookStreamEvent) => {
+					if (!closed) { try { stream.enqueue(encoder.encode(`${JSON.stringify(event)}\n`)); } catch { closed = true; } }
+				};
+				const close = () => {
+					if (closed) return;
+					closed = true;
+					try { stream.close(); } catch { /* detached view */ }
+				};
+				write({ type: "thread", thread });
+				if (!run) { write({ type: "done", thread }); close(); return; }
+				const listener = (event: BookStreamEvent) => {
+					write(event);
+					if (event.type === "done" || event.type === "error") { run.listeners.delete(listener); close(); }
+				};
+				write({ type: "text", text: run.text });
+				run.listeners.add(listener);
+				detach = () => { closed = true; run.listeners.delete(listener); };
+				void run.settled.then(() => {
+					if (closed) return;
+					const latest = store.getBook(bookId)?.threads.find((entry) => entry.id === thread.id);
+					write(latest ? { type: "done", thread: latest } : { type: "error", error: "The thread is gone." });
+					run.listeners.delete(listener);
+					close();
+				});
+			},
+			cancel() { detach(); }, // closing or reloading the view does not stop the answer
+		});
+		return new Response(body, { headers: { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-cache, no-transform" } });
+	}
+
+	/** The thread as the companion sees it: opening images and context in the
+	 *  first user turn, then plain question/answer text. Consecutive learner
+	 *  messages (an answer that never saved) merge so roles alternate. */
+	async function modelTurns(book: BookRecord, thread: BookThread, engine: PiEngine): Promise<BookModelTurn[] | Response> {
+		const resizeOptions = engine.model.inputLimits?.images?.resize;
+		const prepare = async (imageId: string | undefined, label: string): Promise<BookModelImage | null> => {
+			const stored = imageId ? store.readImage(book.id, imageId) : null;
+			if (!stored) return null;
+			const processed = await processImage(stored.bytes, stored.mimeType, { resizeOptions });
+			return processed.ok ? { label, data: processed.data, mimeType: processed.mimeType } : null;
+		};
+		const crop = await prepare(thread.cropImage, "The region the learner selected on that page:");
+		if (!crop) return error("The selected region's image is missing or could not be prepared. Select the region again.", 409);
+		const page = await prepare(thread.pageImage, "The whole page, for context:");
+		const images = page ? [page, crop] : [crop];
+		const turns: BookModelTurn[] = [];
+		for (const message of thread.messages) {
+			if (message.role === "user") {
+				const previous = turns.at(-1);
+				if (previous?.role === "user") { previous.text += `\n\n${message.text}`; continue; }
+				if (turns.length === 0) {
+					const context = bookContextBlock(thread);
+					turns.push({ role: "user", lead: bookThreadPreamble(book, thread), images,
+						text: `${context ? `${context}\n\n` : ""}${thread.mode === "recall"
+							? `The learner was asked to state from memory: "${bookEntryName(book.entries?.find((entry) => entry.id === thread.entryId) ?? { label: "", title: "", page: thread.page })}". The selected region is the book's own statement and is the reference. They wrote, without seeing the page:`
+							: thread.mode === "teaser"
+								? "The learner asks for a brain teaser about the selected region, to build intuition for it. Pose one and stop; do not solve it. Their request:"
+							: thread.mode === "explain"
+								? "The learner's own explanation of the selected region, written to test their understanding. Check it; do not explain the region yourself:"
+								: "The learner's question about the selected region:"}\n${message.text}` });
+				} else turns.push({ role: "user", text: message.text });
+			} else {
+				const notes: string[] = [];
+				if (message.stopped) notes.push("(The learner stopped this answer here.)");
+				if (message.error !== undefined) notes.push("(This answer failed before it finished.)");
+				turns.push({ role: "assistant", text: [message.text.trim(), ...notes].filter(Boolean).join("\n\n") || "(No answer was produced.)" });
+			}
+		}
+		return turns;
+	}
+
+	async function ask(id: string, input: BookAskInput): Promise<Response> {
+		if (!store.getBook(id)) return error("Unknown book", 404);
+		const engine = await deps.engineFor();
+		if (engine instanceof Response) return engine;
+		if (!engine.model.input.includes("image")) {
+			return error("The Strong model does not accept images, and the reader sends the selected region as an image. Choose an image-capable Strong model in Settings.", 400);
+		}
+		// No awaits between reading, deduplicating, saving and registration.
+		const book = store.getBook(id);
+		if (!book) return error("Unknown book", 404);
+		let thread: BookThread;
+		/** What the model sees; a retry omits the failed last answer. */
+		let modelThread: BookThread;
+		if (input.kind === "recall") {
+			const duplicate = input.requestId ? book.threads.find((entry) => entry.messages.some((message) => message.requestId === input.requestId)) : undefined;
+			if (duplicate) return responseFor(id, duplicate, runs.get(runKey(id, duplicate.id)));
+			const entry = book.entries?.find((candidate) => candidate.id === input.entryId);
+			if (!entry) return error("Unknown bank entry", 404);
+			const at = new Date().toISOString();
+			// The thread carries the entry's own images: the region is the reference the attempt is checked against.
+			thread = {
+				id: newBookThreadId(), page: entry.page, region: entry.region, cropImage: entry.cropImage,
+				...(entry.pageImage ? { pageImage: entry.pageImage } : {}),
+				mode: "recall", entryId: entry.id, createdAt: at,
+				messages: [{ id: newBookMessageId(), role: "user", text: input.text, at, ...(input.requestId ? { requestId: input.requestId } : {}) }],
+			};
+			modelThread = thread;
+		} else if (input.kind === "open") {
+			const duplicate = input.requestId ? book.threads.find((entry) => entry.messages.some((message) => message.requestId === input.requestId)) : undefined;
+			if (duplicate) return responseFor(id, duplicate, runs.get(runKey(id, duplicate.id)));
+			const cropBytes = decodeImage(input.crop);
+			if (!cropBytes) return error("The selected region's image is not a valid PNG or JPEG.", 400);
+			const pageBytes = input.pageImage ? decodeImage(input.pageImage) : null;
+			if (input.pageImage && !pageBytes) return error("The page image is not a valid PNG or JPEG.", 400);
+			const at = new Date().toISOString();
+			const question: BookThreadMessage = { id: newBookMessageId(), role: "user", text: input.text, at, ...(input.requestId ? { requestId: input.requestId } : {}) };
+			thread = {
+				id: newBookThreadId(), page: input.page, region: input.region,
+				cropImage: store.saveImage(id, cropBytes, input.crop.mimeType),
+				...(pageBytes && input.pageImage ? { pageImage: store.saveImage(id, pageBytes, input.pageImage.mimeType) } : {}),
+				...(input.context ? { context: input.context } : {}),
+				...(input.mode ? { mode: input.mode } : {}),
+				createdAt: at, messages: [question],
+			};
+			modelThread = thread;
+		} else {
+			const target = book.threads.find((entry) => entry.id === input.threadId);
+			if (!target) return error("Unknown thread", 404);
+			const active = runs.get(runKey(id, target.id));
+			if (input.requestId && (active?.operationId === input.requestId || target.messages.some((message) => message.requestId === input.requestId))) {
+				return responseFor(id, target, active);
+			}
+			if (active) return error("This thread is still being answered", 409);
+			if (input.kind === "retry") {
+				const last = target.messages.at(-1);
+				if (last?.role === "assistant" && last.error !== undefined) {
+					// Keep the failed attempt in the saved thread; omit it from this request only.
+					modelThread = { ...target, messages: target.messages.slice(0, target.messages.findLastIndex((message) => message.role === "user") + 1) };
+				} else if (bookThreadAwaitsAnswer(target)) modelThread = target;
+				else return error("Nothing to retry", 409);
+				thread = target;
+			} else {
+				const question: BookThreadMessage = { id: newBookMessageId(), role: "user", text: input.text, at: new Date().toISOString(), ...(input.requestId ? { requestId: input.requestId } : {}) };
+				thread = { ...target, messages: [...target.messages, question] };
+				modelThread = thread;
+			}
+		}
+		const saved = store.updateBook(id, (current) => ({
+			...current,
+			threads: current.threads.some((entry) => entry.id === thread.id)
+				? current.threads.map((entry) => entry.id === thread.id ? thread : entry)
+				: [...current.threads, thread],
+		}));
+		if (!saved) return error("Unknown book", 404);
+		const key = runKey(id, thread.id);
+		const run: BookRun = {
+			controller: new AbortController(), text: "", answerId: newBookMessageId(), operationId: input.requestId,
+			listeners: new Set(), settled: Promise.resolve(),
+		};
+		runs.set(key, run);
+		const broadcast = (event: BookStreamEvent) => {
+			for (const listener of [...run.listeners]) { try { listener(event); } catch { /* detached view */ } }
+		};
+		const model = `${engine.model.provider}:${engine.model.id}`;
+		run.settled = (async () => {
+			let settledThread: BookThread | undefined;
+			let failure: string | undefined;
+			try {
+				const turns = await modelTurns(saved, modelThread, engine);
+				// A recall is checked against the saved region alone: nothing to look up.
+				const lookup = turns instanceof Response || modelThread.mode === "recall" ? null : await lookupFor(saved, engine).catch(() => null);
+				const result = turns instanceof Response
+					? { text: "", outcome: "error" as const, errorMessage: ((await turns.json()) as { error?: string }).error ?? "The question could not be prepared.", usage: undefined, pages: [] as number[] }
+					: await streamBookAnswer({ engine, instructions: deps.instructions(lookup !== null), turns, signal: run.controller.signal, sessionId: id,
+						...(lookup ? { lookup } : {}),
+						onActivity: (line) => broadcast({ type: "activity", text: line }),
+						onText: (text) => { run.text = text; broadcast({ type: "text", text }); } });
+				const answer: BookThreadMessage = {
+					id: run.answerId, role: "assistant", text: result.text, at: new Date().toISOString(), model,
+					...(input.requestId ? { requestId: input.requestId } : {}),
+					...(result.outcome === "aborted" ? { stopped: true } : {}),
+					...(result.outcome === "error" ? { error: result.errorMessage ?? "The model call failed." } : {}),
+					...(result.pages.length > 0 ? { pages: result.pages } : {}),
+					...(result.usage ? { usage: { inputTokens: result.usage.input, outputTokens: result.usage.output, cacheReadTokens: result.usage.cacheRead, cacheWriteTokens: result.usage.cacheWrite } } : {}),
+				};
+				store.updateBook(id, (current) => ({
+					...current,
+					threads: current.threads.map((entry) => {
+						if (entry.id !== thread.id) return entry;
+						settledThread = { ...entry, messages: [...entry.messages, answer] };
+						return settledThread;
+					}),
+				}));
+			} catch (err) {
+				console.error(`[book ${id}] answer failed to save:`, err);
+				failure = "The answer could not be saved.";
+			} finally {
+				runs.delete(key);
+				if (settledThread) broadcast({ type: "done", thread: settledThread });
+				else broadcast({ type: "error", error: failure ?? "The thread is gone." });
+				run.listeners.clear();
+			}
+		})();
+		return responseFor(id, thread, run);
+	}
+
+	function stop(id: string, threadId: string): boolean {
+		const run = runs.get(runKey(id, threadId));
+		if (!run) return false;
+		run.controller.abort();
+		return true;
+	}
+
+	function deleteThread(id: string, threadId: string): Response {
+		if (!isBookThreadId(threadId)) return error("Unknown thread", 404);
+		const book = store.getBook(id);
+		if (!book) return error("Unknown book", 404);
+		if (!book.threads.some((entry) => entry.id === threadId)) return error("Unknown thread", 404);
+		runs.get(runKey(id, threadId))?.controller.abort();
+		const saved = store.updateBook(id, (current) => ({ ...current, threads: current.threads.filter((entry) => entry.id !== threadId) }));
+		if (saved) store.pruneImages(id, referencedImages(saved));
+		return Response.json({ ok: true });
+	}
+
+	function addHighlight(id: string, input: BookHighlightInput): Response {
+		const book = store.getBook(id);
+		if (!book) return error("Unknown book", 404);
+		// Marking the same region in the same ink twice is one highlight: a
+		// repeated request (a double click, a retried save) returns the first.
+		const same = (book.highlights ?? []).find((entry) => entry.page === input.page && entry.color === input.color
+			&& entry.region.x === input.region.x && entry.region.y === input.region.y
+			&& entry.region.width === input.region.width && entry.region.height === input.region.height);
+		if (same) return Response.json({ highlight: same });
+		const highlight: BookHighlight = { id: newBookHighlightId(), page: input.page, region: input.region, color: input.color, createdAt: new Date().toISOString() };
+		const saved = store.updateBook(id, (current) => ({ ...current, highlights: [...(current.highlights ?? []), highlight] }));
+		return saved ? Response.json({ highlight }, { status: 201 }) : error("Unknown book", 404);
+	}
+
+	function updateHighlight(id: string, highlightId: string, color: BookHighlightColor): Response {
+		const book = isBookHighlightId(highlightId) ? store.getBook(id) : null;
+		if (!book?.highlights?.some((entry) => entry.id === highlightId)) return error("Unknown highlight", 404);
+		let changed: BookHighlight | undefined;
+		store.updateBook(id, (current) => ({
+			...current,
+			highlights: (current.highlights ?? []).map((entry) => entry.id === highlightId ? (changed = { ...entry, color }) : entry),
+		}));
+		return changed ? Response.json({ highlight: changed }) : error("Unknown highlight", 404);
+	}
+
+	function deleteHighlight(id: string, highlightId: string): Response {
+		const book = isBookHighlightId(highlightId) ? store.getBook(id) : null;
+		if (!book?.highlights?.some((entry) => entry.id === highlightId)) return error("Unknown highlight", 404);
+		store.updateBook(id, (current) => ({ ...current, highlights: (current.highlights ?? []).filter((entry) => entry.id !== highlightId) }));
+		return Response.json({ ok: true });
+	}
+
+	async function addEntry(id: string, input: BookEntryInput): Promise<Response> {
+		if (!store.getBook(id)) return error("Unknown book", 404);
+		const cropBytes = decodeImage(input.crop);
+		if (!cropBytes) return error("The selected region's image is not a valid PNG or JPEG.", 400);
+		const pageBytes = input.pageImage ? decodeImage(input.pageImage) : null;
+		if (input.pageImage && !pageBytes) return error("The page image is not a valid PNG or JPEG.", 400);
+		// Best effort: without a model, or when it fails, the entry is saved untitled and can be named by hand.
+		let description: ReturnType<typeof sanitizeBookEntryDescription> = null;
+		try {
+			const engine = await deps.engineFor();
+			if (!(engine instanceof Response) && engine.model.input.includes("image")) {
+				const prepared = await processImage(cropBytes, input.crop.mimeType, { resizeOptions: engine.model.inputLimits?.images?.resize });
+				if (prepared.ok) {
+					const describe = deps.describeEntry ?? ((model: PiEngine, picture: { data: string; mimeType: string }) => describeBookEntry({ engine: model, image: picture, locale: deps.locale?.() ?? "en" }));
+					description = sanitizeBookEntryDescription(await describe(engine, { data: prepared.data, mimeType: prepared.mimeType }));
+				}
+			}
+		} catch { /* saved untitled below */ }
+		const now = new Date();
+		const entry: BookEntry = {
+			id: newBookEntryId(), page: input.page, region: input.region,
+			cropImage: store.saveImage(id, cropBytes, input.crop.mimeType),
+			...(pageBytes && input.pageImage ? { pageImage: store.saveImage(id, pageBytes, input.pageImage.mimeType) } : {}),
+			kind: description?.kind ?? "other", label: description?.label ?? "", title: description?.title ?? "", statement: description?.statement ?? "",
+			createdAt: now.toISOString(), intervalDays: BOOK_ENTRY_FIRST_INTERVAL_DAYS,
+			due: new Date(now.getTime() + BOOK_ENTRY_FIRST_INTERVAL_DAYS * 24 * 60 * 60 * 1000).toISOString(),
+			reviews: [],
+		};
+		const saved = store.updateBook(id, (current) => ({ ...current, entries: [...(current.entries ?? []), entry] }));
+		return saved ? Response.json({ entry, described: description !== null }, { status: 201 }) : error("Unknown book", 404);
+	}
+
+	/** Apply a change to one entry; null when the book or the entry is unknown. */
+	function changeEntry(id: string, entryId: string, change: (entry: BookEntry) => BookEntry): BookEntry | null {
+		if (!isBookEntryId(entryId) || !store.getBook(id)?.entries?.some((entry) => entry.id === entryId)) return null;
+		let changed: BookEntry | null = null;
+		store.updateBook(id, (current) => ({
+			...current,
+			entries: (current.entries ?? []).map((entry) => entry.id === entryId ? (changed = change(entry)) : entry),
+		}));
+		return changed;
+	}
+
+	function updateEntry(id: string, entryId: string, input: BookEntryUpdate): Response {
+		const entry = changeEntry(id, entryId, (current) => ({ ...current, ...input }));
+		return entry ? Response.json({ entry }) : error("Unknown bank entry", 404);
+	}
+
+	function deleteEntry(id: string, entryId: string): Response {
+		if (!isBookEntryId(entryId) || !store.getBook(id)?.entries?.some((entry) => entry.id === entryId)) return error("Unknown bank entry", 404);
+		const saved = store.updateBook(id, (current) => ({ ...current, entries: (current.entries ?? []).filter((entry) => entry.id !== entryId) }));
+		if (saved) store.pruneImages(id, referencedImages(saved));
+		return Response.json({ ok: true });
+	}
+
+	function reviewEntry(id: string, entryId: string, review: { rating: BookEntryRating; threadId?: string }): Response {
+		const now = new Date();
+		const entry = changeEntry(id, entryId, (current) => {
+			// One verdict per recall thread: a repeated click must not stretch the gap twice.
+			if (review.threadId && current.reviews.some((past) => past.threadId === review.threadId)) return current;
+			return { ...current, ...nextEntrySchedule(current, review.rating, now), reviews: [...current.reviews, { at: now.toISOString(), rating: review.rating, ...(review.threadId ? { threadId: review.threadId } : {}) }] };
+		});
+		return entry ? Response.json({ entry }) : error("Unknown bank entry", 404);
+	}
+
+	function addNote(id: string, input: { page: number; region: BookRegion }): Response {
+		const at = new Date().toISOString();
+		const note: BookNote = { id: newBookNoteId(), page: input.page, region: input.region, text: "", images: [], createdAt: at, updatedAt: at };
+		const saved = store.updateBook(id, (current) => ({ ...current, notes: [...(current.notes ?? []), note] }));
+		return saved ? Response.json({ note }, { status: 201 }) : error("Unknown book", 404);
+	}
+
+	function updateNote(id: string, noteId: string, input: BookNoteUpdate): Response {
+		const existing = isBookNoteId(noteId) ? store.getBook(id)?.notes?.find((note) => note.id === noteId) : undefined;
+		if (!existing) return error("Unknown note", 404);
+		const pictures: { bytes: Uint8Array; mimeType: BookImageInput["mimeType"] }[] = [];
+		for (const image of input.addImages ?? []) {
+			const bytes = decodeImage(image);
+			if (!bytes) return error("A picture is not a valid PNG or JPEG.", 400);
+			pictures.push({ bytes, mimeType: image.mimeType });
+		}
+		const kept = existing.images.filter((image) => !input.removeImages?.includes(image));
+		if (kept.length + pictures.length > BOOK_NOTE_MAX_IMAGES) return error(`A note holds at most ${BOOK_NOTE_MAX_IMAGES} pictures.`, 400);
+		const added = pictures.map((picture) => store.saveImage(id, picture.bytes, picture.mimeType));
+		let changed: BookNote | undefined;
+		const saved = store.updateBook(id, (current) => ({
+			...current,
+			notes: (current.notes ?? []).map((note) => {
+				if (note.id !== noteId) return note;
+				const images = note.images.filter((image) => !input.removeImages?.includes(image));
+				// The same picture added twice is one picture.
+				for (const image of added) if (!images.includes(image)) images.push(image);
+				changed = { ...note, ...(input.text !== undefined ? { text: input.text } : {}), images, updatedAt: new Date().toISOString() };
+				return changed;
+			}),
+		}));
+		if (saved && input.removeImages?.length) store.pruneImages(id, referencedImages(saved));
+		return changed ? Response.json({ note: changed }) : error("Unknown note", 404);
+	}
+
+	function deleteNote(id: string, noteId: string): Response {
+		if (!isBookNoteId(noteId) || !store.getBook(id)?.notes?.some((note) => note.id === noteId)) return error("Unknown note", 404);
+		const saved = store.updateBook(id, (current) => ({ ...current, notes: (current.notes ?? []).filter((note) => note.id !== noteId) }));
+		if (saved) store.pruneImages(id, referencedImages(saved));
+		return Response.json({ ok: true });
+	}
+
+	return { list, get, add, update, remove, file, image, ask, stop, deleteThread, addHighlight, updateHighlight, deleteHighlight,
+		addEntry, updateEntry, deleteEntry, reviewEntry, addNote, updateNote, deleteNote,
+		settled: (id, threadId) => runs.get(runKey(id, threadId))?.settled ?? Promise.resolve() };
+}
+
+/** The companion answers on the Strong slot: explanation quality is the
+ *  point. A missing model or connection refuses honestly, like every other
+ *  role; nothing falls back to another provider. */
+async function productionEngineFor(): Promise<PiEngine | Response> {
+	const slot = resolveSlot(stores.settingsStore.readSettings()?.models?.strong);
+	if (!slot) return Response.json(modelsNotConfigured(["strong"]), { status: 503 });
+	if (isSubscriptionProvider(slot.provider)) await refreshConnectionCatalog(slot.provider);
+	if (!providerKeyPresent(slot.provider)) return Response.json(providerKeyMissingEnvelope(slot.provider, ["strong"]), { status: 503 });
+	try {
+		return piEngineForSpec({ provider: slot.provider, id: slot.id, thinkingLevel: slot.thinkingLevel }, false,
+			{ captured() {}, beforeDispatch() {}, noDispatch() {} },
+			() => stores.settingsStore.readSettings()?.models?.strong?.cacheRetention);
+	} catch {
+		return Response.json({ error: "The selected model is unavailable." }, { status: 503 });
+	}
+}
+
+interface BookGlobal { __lhBookService?: BookService }
+/** One service per process: route modules compile separately, runs must not. */
+export const books: BookService = ((globalThis as typeof globalThis & BookGlobal).__lhBookService ??= createBookService({
+	bookStore: stores.bookStore, engineFor: productionEngineFor,
+	instructions: (lookup) => composeBookReaderInstructions(effectiveSettings().agent.prompts, lookup, effectiveSettings().general.language),
+	locale: () => effectiveSettings().general.language,
+}));

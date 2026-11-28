@@ -1,0 +1,885 @@
+/**
+ * The library (books wave): input validation and byte ranges (pure), the
+ * fs store, and the service end to end on pi's faux provider — adding a
+ * book by path, serving its bytes in ranges, and asking about a region.
+ */
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import * as zlib from "node:zlib";
+import { after, describe, it } from "node:test";
+
+// ── the seam, BEFORE any config-loading import ─────────────────────────────
+const TMP_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "lh-books-"));
+process.env.LH_DATA_DIR = TMP_DATA;
+
+const { bookStore } = await import("../src/store/books.ts");
+const { createBookService } = await import("../src/server/books.ts");
+const { composeBookReaderInstructions } = await import("../src/agent/book-reader.ts");
+const core = await import("../src/core/index.ts");
+const { courseViews } = await import("../src/server/courses.ts");
+import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall, type AssistantMessage, type TranscriptContext } from "@earendil-works/pi-ai";
+import type { BookLookup } from "../src/agent/book-reader.ts";
+import type { BookRecord, BookThread } from "../src/core/index.ts";
+import type { PiEngine } from "../src/agent/models.ts";
+import { tinyPdf } from "./helpers/tiny-pdf.ts";
+import type { BookSummary } from "../src/core/index.ts";
+import type { SourceDirectory } from "../src/core/source-organization.ts";
+
+const { parseBookAddInput, parseBookAskInput, parseBookRegion, parseBookUpdateInput, parseByteRange, bookTitleFromPath, BookInputError, isBookId, newBookId } = core;
+
+after(() => {
+	fs.rmSync(TMP_DATA, { recursive: true, force: true });
+});
+
+// ── fixtures ────────────────────────────────────────────────────────────────
+
+/** A real, decodable 8×8 PNG of one color: the service verifies bytes
+ *  against the declared format and the image processor decodes them. */
+function png(rgb: [number, number, number]): string {
+	const size = 8;
+	const chunk = (type: string, data: Buffer): Buffer => {
+		const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
+		const length = Buffer.alloc(4);
+		length.writeUInt32BE(data.length);
+		const crc = Buffer.alloc(4);
+		crc.writeUInt32BE(zlib.crc32(body) >>> 0);
+		return Buffer.concat([length, body, crc]);
+	};
+	const header = Buffer.alloc(13);
+	header.writeUInt32BE(size, 0);
+	header.writeUInt32BE(size, 4);
+	header.set([8, 2, 0, 0, 0], 8); // 8-bit RGB, no interlace
+	const row = Buffer.concat([Buffer.from([0]), Buffer.from(Array.from({ length: size }, () => rgb).flat())]);
+	const pixels = Buffer.concat(Array.from({ length: size }, () => row));
+	return Buffer.concat([
+		Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+		chunk("IHDR", header), chunk("IDAT", zlib.deflateSync(pixels)), chunk("IEND", Buffer.alloc(0)),
+	]).toString("base64");
+}
+const PNG = png([255, 255, 255]);
+/** Another picture, so it stores under another id. */
+const PNG_2 = png([200, 30, 30]);
+const REGION = { x: 0.1, y: 0.2, width: 0.5, height: 0.1 };
+
+function writePdf(name: string, text = "Theorem 1. Every bounded sequence has a convergent subsequence."): string {
+	const file = path.join(TMP_DATA, name);
+	fs.writeFileSync(file, tinyPdf([{ runs: [{ text, x: 72, y: 700 }] }]));
+	return fs.realpathSync.native(file);
+}
+
+interface Ndjson {
+	type: string;
+	text?: string;
+	error?: string;
+	thread?: BookThread;
+}
+
+async function readAll(res: Response): Promise<Ndjson[]> {
+	const body = await res.text();
+	return body.split("\n").filter((line) => line.trim()).map((line) => JSON.parse(line) as Ndjson);
+}
+
+function setup(opts: { images?: boolean; lookup?: BookLookup | null; describe?: () => unknown } = {}) {
+	const faux = createFauxCore({});
+	const base = faux.getModel();
+	const engine: PiEngine = { model: { ...base, input: opts.images === false ? ["text"] : ["text", "image"] }, streamFn: faux.streamSimple };
+	const contexts: TranscriptContext[] = [];
+	let refusal: Response | null = null;
+	const service = createBookService({
+		bookStore,
+		engineFor: async () => refusal ?? engine,
+		instructions: (lookup) => `BOOK-INSTRUCTIONS${lookup ? " +LOOKUP" : ""}`,
+		resolvePath: (input) => fs.realpathSync.native(input),
+		...(opts.lookup !== undefined ? { lookupFor: async () => opts.lookup ?? null } : {}),
+		describeEntry: async () => (opts.describe ?? (() => ({ kind: "definition", label: "Definition 2.8", title: "Field", statement: "A field is a commutative ring with $1 \\neq 0$ in which every nonzero element is invertible." })))(),
+	});
+	const answer = (reply: string | AssistantMessage) =>
+		faux.appendResponses([(context) => {
+			contexts.push(context);
+			return typeof reply === "string" ? fauxAssistantMessage(reply) : reply;
+		}]);
+	return { faux, service, answer, contexts, refuse: (r: Response | null) => (refusal = r) };
+}
+
+async function addBook(service: ReturnType<typeof setup>["service"], file: string): Promise<string> {
+	const res = service.add({ path: file });
+	const body = await res.json() as { book: { id: string } };
+	return body.book.id;
+}
+
+const openAsk = (text = "Why does this follow?") => ({
+	kind: "open" as const, page: 1, region: REGION, crop: { mimeType: "image/png" as const, data: PNG },
+	pageImage: { mimeType: "image/png" as const, data: PNG_2 }, context: { page: "Theorem 1. Every bounded sequence…" }, text,
+});
+
+// ── pure core ───────────────────────────────────────────────────────────────
+
+describe("book input validation", () => {
+	it("derives a title from the file name", () => {
+		assert.equal(bookTitleFromPath("C:\\Books\\Nakahara_Geometry.pdf"), "Nakahara Geometry");
+		assert.equal(bookTitleFromPath("/home/me/books/evans-pde.PDF"), "evans-pde");
+		assert.equal(bookTitleFromPath(""), "Untitled book");
+	});
+
+	it("accepts a quoted pasted path and refuses empty or malformed bodies", () => {
+		assert.deepEqual(parseBookAddInput({ path: '  "C:\\Books\\a.pdf"  ' }), { path: "C:\\Books\\a.pdf" });
+		assert.deepEqual(parseBookAddInput({ path: "/b.pdf", title: "  Real   Analysis " }), { path: "/b.pdf", title: "Real Analysis" });
+		for (const bad of [null, {}, { path: "" }, { path: 3 }, { path: "a\0b" }, { path: "/b.pdf", title: "" }]) {
+			assert.throws(() => parseBookAddInput(bad), BookInputError);
+		}
+	});
+
+	it("validates updates and refuses an empty one", () => {
+		assert.deepEqual(parseBookUpdateInput({ lastPage: 12, opened: true }), { lastPage: 12, opened: true });
+		for (const bad of [{}, { lastPage: 0 }, { lastPage: 1.5 }, { pageCount: -3 }, { opened: "yes" }, { title: "   " }]) {
+			assert.throws(() => parseBookUpdateInput(bad), BookInputError);
+		}
+	});
+
+	it("clamps a region into the page and refuses a degenerate one", () => {
+		assert.deepEqual(parseBookRegion({ x: -0.2, y: 0.9, width: 0.5, height: 0.5 }), { x: 0, y: 0.9, width: 0.5, height: 0.1 });
+		assert.throws(() => parseBookRegion({ x: 0.5, y: 0.5, width: 0.001, height: 0.3 }), BookInputError);
+		assert.throws(() => parseBookRegion({ x: 0, y: 0, width: Number.NaN, height: 1 }), BookInputError);
+		assert.throws(() => parseBookRegion(null), BookInputError);
+	});
+
+	it("distinguishes a new thread, a follow-up and a retry", () => {
+		const open = parseBookAskInput({ page: 3, region: REGION, crop: { mimeType: "image/png", data: PNG }, text: "  why?  ", requestId: "r1" });
+		assert.equal(open.kind, "open");
+		assert.equal(open.kind === "open" && open.text, "why?");
+		assert.deepEqual(parseBookAskInput({ threadId: "bt_abc_0123abcd", text: "and then?" }), { kind: "follow-up", threadId: "bt_abc_0123abcd", text: "and then?" });
+		assert.deepEqual(parseBookAskInput({ threadId: "bt_abc_0123abcd", retry: true }), { kind: "retry", threadId: "bt_abc_0123abcd" });
+	});
+
+	it("refuses bad asks", () => {
+		const crop = { mimeType: "image/png", data: PNG };
+		for (const bad of [
+			null,
+			{ page: 1, region: REGION, crop, text: "" },
+			{ page: 0, region: REGION, crop, text: "q" },
+			{ page: 1, region: REGION, text: "q" },
+			{ page: 1, region: REGION, crop: { mimeType: "image/gif", data: PNG }, text: "q" },
+			{ page: 1, region: REGION, crop: { mimeType: "image/png", data: "not base64!" }, text: "q" },
+			{ threadId: "../etc", text: "q" },
+			{ threadId: "bt_abc_0123abcd", retry: true, requestId: "bad id" },
+		]) {
+			assert.throws(() => parseBookAskInput(bad), BookInputError);
+		}
+	});
+});
+
+describe("byte ranges", () => {
+	it("parses the single-range forms a PDF reader sends", () => {
+		assert.deepEqual(parseByteRange(null, 1000), { kind: "full" });
+		assert.deepEqual(parseByteRange("bytes=0-99", 1000), { kind: "partial", start: 0, end: 99 });
+		assert.deepEqual(parseByteRange("bytes=900-", 1000), { kind: "partial", start: 900, end: 999 });
+		assert.deepEqual(parseByteRange("bytes=-100", 1000), { kind: "partial", start: 900, end: 999 });
+		assert.deepEqual(parseByteRange("bytes=500-5000", 1000), { kind: "partial", start: 500, end: 999 });
+	});
+
+	it("reports a range past the end and falls back on anything unusual", () => {
+		assert.deepEqual(parseByteRange("bytes=1000-", 1000), { kind: "unsatisfiable" });
+		assert.deepEqual(parseByteRange("bytes=-0", 1000), { kind: "unsatisfiable" });
+		assert.deepEqual(parseByteRange("bytes=0-1,5-9", 1000), { kind: "full" });
+		assert.deepEqual(parseByteRange("items=0-1", 1000), { kind: "full" });
+		assert.deepEqual(parseByteRange("bytes=9-3", 1000), { kind: "full" });
+	});
+});
+
+// ── store ───────────────────────────────────────────────────────────────────
+
+describe("book store", () => {
+	const record = (): BookRecord => ({
+		version: 1, id: newBookId(), title: "Store test", path: "/nowhere/a.pdf", fingerprint: { size: 1, head: "00" }, addedAt: new Date().toISOString(), threads: [],
+	});
+
+	it("round-trips a record and updates it in place", () => {
+		const book = record();
+		bookStore.saveBook(book);
+		assert.equal(bookStore.getBook(book.id)?.title, "Store test");
+		assert.equal(bookStore.updateBook(book.id, (current) => ({ ...current, lastPage: 7 }))?.lastPage, 7);
+		assert.equal(bookStore.getBook(book.id)?.lastPage, 7);
+		assert.ok(bookStore.listBooks().some((entry) => entry.id === book.id));
+		bookStore.deleteBook(book.id);
+		assert.equal(bookStore.getBook(book.id), null);
+	});
+
+	it("stores images by content and prunes the unreferenced", () => {
+		const book = record();
+		bookStore.saveBook(book);
+		const first = bookStore.saveImage(book.id, Buffer.from(PNG, "base64"), "image/png");
+		const second = bookStore.saveImage(book.id, Buffer.from(PNG_2, "base64"), "image/png");
+		assert.match(first, /^[a-f0-9]{64}$/);
+		assert.notEqual(first, second);
+		assert.equal(bookStore.saveImage(book.id, Buffer.from(PNG, "base64"), "image/png"), first);
+		assert.equal(bookStore.readImage(book.id, first)?.mimeType, "image/png");
+		bookStore.pruneImages(book.id, new Set([second]));
+		assert.equal(bookStore.readImage(book.id, first), null);
+		assert.ok(bookStore.readImage(book.id, second));
+		bookStore.deleteBook(book.id);
+	});
+
+	it("never resolves an id outside the books directory", () => {
+		assert.equal(isBookId("../../etc"), false);
+		assert.equal(bookStore.getBook("../../etc"), null);
+		assert.equal(bookStore.readImage("../x", "a".repeat(64)), null);
+		assert.throws(() => bookStore.saveBook({ ...record(), id: "../escape" }));
+	});
+});
+
+// ── service ─────────────────────────────────────────────────────────────────
+
+describe("book service: library", () => {
+	it("adds a PDF by path, once", async () => {
+		const { service } = setup();
+		const file = writePdf("analysis.pdf");
+		const first = service.add({ path: file });
+		assert.equal(first.status, 201);
+		const added = await first.json() as { book: { id: string; title: string; available: boolean }; existing: boolean };
+		assert.equal(added.book.title, "analysis");
+		assert.equal(added.book.available, true);
+		assert.equal(added.existing, false);
+		const again = await service.add({ path: file }).json() as { book: { id: string }; existing: boolean };
+		assert.equal(again.existing, true);
+		assert.equal(again.book.id, added.book.id);
+		assert.ok(service.list().some((book) => book.id === added.book.id));
+		assert.equal(fs.existsSync(path.join(TMP_DATA, "books", added.book.id, "book.json")), true);
+	});
+
+	it("refuses relative paths, folders, missing files and non-PDFs", async () => {
+		const { service } = setup();
+		const text = path.join(TMP_DATA, "notes.pdf");
+		fs.writeFileSync(text, "just some notes");
+		for (const [bad, message] of [
+			["relative/book.pdf", /full path/],
+			[TMP_DATA, /folder/],
+			[path.join(TMP_DATA, "absent.pdf"), /No file|cannot be opened/],
+			[text, /not a PDF/],
+		] as const) {
+			const res = service.add({ path: bad });
+			assert.equal(res.status, 400);
+			assert.match((await res.json() as { error: string }).error, message);
+		}
+	});
+
+	it("renames, saves the reading position, and relocates with a notice when the file differs", async () => {
+		const { service } = setup();
+		const id = await addBook(service, writePdf("topology.pdf"));
+		const renamed = await service.update(id, { title: "Munkres", lastPage: 42, pageCount: 500, opened: true }).json() as { book: { title: string; lastPage: number; openedAt?: string }; notice?: string };
+		assert.equal(renamed.book.title, "Munkres");
+		assert.equal(renamed.book.lastPage, 42);
+		assert.ok(renamed.book.openedAt);
+		assert.equal(renamed.notice, undefined);
+		const moved = await service.update(id, { path: writePdf("other.pdf", "A different document entirely.") }).json() as { book: { path: string }; notice?: string };
+		assert.match(moved.book.path, /other\.pdf$/);
+		assert.match(moved.notice ?? "", /differs/);
+		assert.equal(service.update("book_x_00000000", { title: "x" }).status, 404);
+	});
+
+	it("reports a book whose PDF has gone", async () => {
+		const { service } = setup();
+		const file = writePdf("gone.pdf");
+		const id = await addBook(service, file);
+		fs.rmSync(file);
+		assert.equal(service.get(id)?.available, false);
+		assert.equal(service.list().find((book) => book.id === id)?.available, false);
+		assert.equal(service.file(id, new Request("http://localhost/x")).status, 404);
+	});
+
+	it("treats a saved path that now resolves somewhere else as missing", async () => {
+		const { service } = setup();
+		const shelf = path.join(TMP_DATA, "shelf");
+		fs.mkdirSync(shelf);
+		fs.writeFileSync(path.join(shelf, "book.pdf"), tinyPdf([{ runs: [{ text: "The book that was added.", x: 72, y: 700 }] }]));
+		const id = await addBook(service, fs.realpathSync.native(path.join(shelf, "book.pdf")));
+		assert.equal(service.get(id)!.available, true);
+		// The folder is swapped for a link to another folder holding a file of the same name.
+		const elsewhere = path.join(TMP_DATA, "elsewhere");
+		fs.mkdirSync(elsewhere);
+		fs.writeFileSync(path.join(elsewhere, "book.pdf"), tinyPdf([{ runs: [{ text: "Some other file entirely.", x: 72, y: 700 }] }]));
+		fs.renameSync(shelf, path.join(TMP_DATA, "shelf-moved"));
+		fs.symlinkSync(elsewhere, shelf, "junction"); // a junction needs no privilege on Windows; elsewhere it is a plain link
+		assert.equal(fs.existsSync(path.join(shelf, "book.pdf")), true);
+		assert.equal(service.get(id)!.available, false);
+		assert.equal(service.list().find((book) => book.id === id)!.available, false);
+		assert.equal(service.file(id, new Request("http://localhost/x")).status, 404);
+	});
+
+	it("serves the PDF whole and in ranges", async () => {
+		const { service } = setup();
+		const file = writePdf("ranges.pdf");
+		const bytes = fs.readFileSync(file);
+		const id = await addBook(service, file);
+		const whole = service.file(id, new Request("http://localhost/x"));
+		assert.equal(whole.status, 200);
+		assert.equal(whole.headers.get("accept-ranges"), "bytes");
+		assert.equal(whole.headers.get("content-length"), String(bytes.length));
+		assert.deepEqual(Buffer.from(await whole.arrayBuffer()), bytes);
+		const part = service.file(id, new Request("http://localhost/x", { headers: { Range: "bytes=5-14" } }));
+		assert.equal(part.status, 206);
+		assert.equal(part.headers.get("content-range"), `bytes 5-14/${bytes.length}`);
+		assert.deepEqual(Buffer.from(await part.arrayBuffer()), bytes.subarray(5, 15));
+		const past = service.file(id, new Request("http://localhost/x", { headers: { Range: `bytes=${bytes.length}-` } }));
+		assert.equal(past.status, 416);
+		assert.equal(past.headers.get("content-range"), `bytes */${bytes.length}`);
+		const head = service.file(id, new Request("http://localhost/x", { method: "HEAD" }));
+		assert.equal(head.status, 200);
+		assert.equal(head.body, null);
+	});
+});
+
+describe("book service: asking about a region", () => {
+	it("opens a thread: NDJSON wire, stored images, the model sees page, region and question", async () => {
+		const { service, answer, contexts } = setup();
+		const id = await addBook(service, writePdf("ask.pdf"));
+		service.update(id, { pageCount: 9 });
+		answer("Because the sequence is bounded.");
+		const lines = await readAll(await service.ask(id, openAsk()));
+		assert.equal(lines[0]!.type, "thread");
+		assert.equal(lines.at(-1)!.type, "done");
+		const thread = lines.at(-1)!.thread!;
+		assert.deepEqual(thread.messages.map((message) => [message.role, message.text]), [["user", "Why does this follow?"], ["assistant", "Because the sequence is bounded."]]);
+		assert.equal(thread.page, 1);
+		assert.deepEqual(thread.region, REGION);
+		// Both pictures are stored with the book, and served back by id.
+		assert.ok(thread.pageImage && thread.pageImage !== thread.cropImage);
+		assert.equal(service.image(id, thread.cropImage).headers.get("content-type"), "image/png");
+		assert.equal(service.image(id, "f".repeat(64)).status, 404);
+		// The saved record carries the thread.
+		assert.equal(service.get(id)!.book.threads.length, 1);
+		// What the model received.
+		const context = contexts[0]!;
+		const serialized = JSON.stringify(context);
+		assert.ok(serialized.includes("BOOK-INSTRUCTIONS"));
+		const user = context.messages.find((message) => message.role === "user")!;
+		assert.ok(Array.isArray(user.content));
+		const blocks = user.content as { type: string; text?: string }[];
+		assert.equal(blocks.filter((block) => block.type === "image").length, 2);
+		const words = blocks.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+		assert.match(words, /page 1 of 9/);
+		assert.match(words, /whole page/);
+		assert.match(words, /region the learner selected/);
+		assert.match(words, /<page_text page="1">/);
+		assert.match(words, /Why does this follow\?/);
+		// Page first, then the region: the order the labels promise.
+		assert.ok(words.indexOf("whole page") < words.indexOf("region the learner selected"));
+	});
+
+	it("continues a thread with plain-text turns and keeps the opening images", async () => {
+		const { service, answer, contexts } = setup();
+		const id = await addBook(service, writePdf("follow.pdf"));
+		answer("First answer.");
+		const thread = (await readAll(await service.ask(id, openAsk("q1")))).at(-1)!.thread!;
+		answer("Second answer.");
+		const next = (await readAll(await service.ask(id, { kind: "follow-up", threadId: thread.id, text: "q2" }))).at(-1)!.thread!;
+		assert.deepEqual(next.messages.map((message) => message.text), ["q1", "First answer.", "q2", "Second answer."]);
+		const roles = contexts[1]!.messages.filter((message) => message.role !== "system").map((message) => message.role);
+		assert.deepEqual(roles, ["user", "assistant", "user"]);
+		assert.equal(JSON.stringify(contexts[1]).split('"type":"image"').length - 1, 2);
+		assert.equal(service.get(id)!.book.threads.length, 1);
+	});
+
+	it("answers one request id once", async () => {
+		const { service, answer, faux } = setup();
+		const id = await addBook(service, writePdf("idempotent.pdf"));
+		answer("Only answer.");
+		const first = (await readAll(await service.ask(id, { ...openAsk(), requestId: "req-1" }))).at(-1)!.thread!;
+		const replay = (await readAll(await service.ask(id, { ...openAsk(), requestId: "req-1" }))).at(-1)!.thread!;
+		assert.equal(replay.id, first.id);
+		assert.equal(service.get(id)!.book.threads.length, 1);
+		assert.equal(faux.getPendingResponseCount(), 0);
+	});
+
+	it("keeps a failed answer in the thread and retries without it", async () => {
+		const { service, answer, contexts } = setup();
+		const id = await addBook(service, writePdf("retry.pdf"));
+		answer(fauxAssistantMessage("", { stopReason: "error", errorMessage: "upstream 500" }));
+		const failed = (await readAll(await service.ask(id, openAsk("q")))).at(-1)!.thread!;
+		assert.equal(failed.messages.at(-1)!.error, "upstream 500");
+		answer("Recovered.");
+		const retried = (await readAll(await service.ask(id, { kind: "retry", threadId: failed.id }))).at(-1)!.thread!;
+		assert.deepEqual(retried.messages.map((message) => message.role), ["user", "assistant", "assistant"]);
+		assert.equal(retried.messages.at(-1)!.text, "Recovered.");
+		// The retry request replays the question only, not the failed attempt.
+		assert.deepEqual(contexts[1]!.messages.filter((message) => message.role !== "system").map((message) => message.role), ["user"]);
+		assert.equal((await service.ask(id, { kind: "retry", threadId: failed.id })).status, 409);
+	});
+
+	it("refuses honestly: unknown book or thread, a text-only model, a missing model, a forged image", async () => {
+		const textOnly = setup({ images: false });
+		const id = await addBook(textOnly.service, writePdf("refuse.pdf"));
+		const noImages = await textOnly.service.ask(id, openAsk());
+		assert.equal(noImages.status, 400);
+		assert.match((await noImages.json() as { error: string }).error, /does not accept images/);
+
+		const { service, refuse } = setup();
+		assert.equal((await service.ask("book_x_00000000", openAsk())).status, 404);
+		assert.equal((await service.ask(id, { kind: "follow-up", threadId: "bt_x_00000000", text: "q" })).status, 404);
+		const forged = await service.ask(id, { ...openAsk(), crop: { mimeType: "image/jpeg", data: PNG } });
+		assert.equal(forged.status, 400);
+		refuse(Response.json({ error: "No model configured" }, { status: 503 }));
+		assert.equal((await service.ask(id, openAsk())).status, 503);
+		assert.equal(service.get(id)!.book.threads.length, 0);
+	});
+
+	it("stops a running answer and keeps what arrived", async () => {
+		const { service, faux } = setup();
+		const id = await addBook(service, writePdf("stop.pdf"));
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => { release = resolve; });
+		faux.appendResponses([async () => (await gate, fauxAssistantMessage("late"))]);
+		const res = await service.ask(id, openAsk());
+		const threadId = service.get(id)!.book.threads[0]!.id;
+		assert.ok(threadId in service.get(id)!.answering);
+		assert.equal((await service.ask(id, { kind: "follow-up", threadId, text: "again" })).status, 409);
+		assert.equal(service.stop(id, threadId), true);
+		release();
+		await readAll(res);
+		await service.settled(id, threadId);
+		const saved = service.get(id)!;
+		assert.equal(saved.book.threads[0]!.messages.at(-1)!.stopped, true);
+		assert.deepEqual(saved.answering, {});
+		assert.equal(service.stop(id, threadId), false);
+	});
+
+	it("deletes a thread with its images, and a book with everything", async () => {
+		const { service, answer } = setup();
+		const id = await addBook(service, writePdf("delete.pdf"));
+		answer("a");
+		const thread = (await readAll(await service.ask(id, openAsk()))).at(-1)!.thread!;
+		assert.equal(service.image(id, thread.cropImage).status, 200);
+		assert.equal(service.deleteThread(id, thread.id).status, 200);
+		assert.equal(service.image(id, thread.cropImage).status, 404);
+		assert.equal(service.deleteThread(id, thread.id).status, 404);
+		assert.equal(service.remove(id), true);
+		assert.equal(service.get(id), null);
+		assert.equal(service.remove(id), false);
+		assert.equal(fs.existsSync(path.join(TMP_DATA, "books", id)), false);
+	});
+});
+
+describe("book service: consulting the rest of the book", () => {
+	const lookUp = (name: string, args: Parameters<typeof fauxToolCall>[1], id: string) => fauxAssistantMessage([fauxToolCall(name, args, { id })], { stopReason: "toolUse" });
+
+	it("searches and reads the PDF before answering, and records the pages it used", async () => {
+		const { service, answer, contexts } = setup();
+		const id = await addBook(service, writePdf("lookup.pdf", "Lemma 3.2. Every Cauchy sequence is bounded."));
+		answer(lookUp("search_book", { query: "lemma 3.2" }, "s1"));
+		answer(lookUp("read_pages", { pages: "1" }, "r1"));
+		answer(fauxAssistantMessage([fauxText("By Lemma 3.2 the sequence is bounded (p. 1).")]));
+		const lines = await readAll(await service.ask(id, openAsk("Why bounded?")));
+		const thread = lines.at(-1)!.thread!;
+		const reply = thread.messages.at(-1)!;
+		assert.equal(reply.text, "By Lemma 3.2 the sequence is bounded (p. 1).");
+		assert.deepEqual(reply.pages, [1]);
+		assert.equal(reply.error, undefined);
+		// The learner is told what the companion is doing while it looks.
+		assert.deepEqual(lines.filter((line) => line.type === "activity").map((line) => line.text), ['Searching the book for "lemma 3.2"', "Reading page 1"]);
+		// The companion was told it can look things up, and each lookup returned the book's own text.
+		assert.ok(JSON.stringify(contexts[0]).includes("BOOK-INSTRUCTIONS +LOOKUP"));
+		assert.ok(JSON.stringify(contexts[0]).includes("search_book"));
+		const afterSearch = JSON.stringify(contexts[1]);
+		assert.ok(afterSearch.includes("--- PDF page 1 ---"));
+		assert.ok(afterSearch.includes(">>> Lemma 3.2. Every Cauchy sequence is bounded."));
+		assert.ok(JSON.stringify(contexts[2]).includes("Every Cauchy sequence is bounded."));
+		// The page text is indexed once and kept beside the record.
+		assert.deepEqual(bookStore.readTextCache(id)?.pages.map((page) => page.includes("Lemma 3.2")), [true]);
+	});
+
+	it("shows viewed pages to the model as images and reports a search with no text layer", async () => {
+		const calls: string[] = [];
+		const lookup: BookLookup = {
+			pageCount: 40,
+			search: async (query) => { calls.push(`search:${query}`); return { unavailable: "This PDF has no searchable text (it looks like a scan)." }; },
+			text: async (pages) => { calls.push(`text:${pages.join(",")}`); return "unused"; },
+			images: async (pages) => { calls.push(`images:${pages.join(",")}`); return pages.map((page) => ({ page, data: PNG, mimeType: "image/png" })); },
+		};
+		const { service, answer, contexts } = setup({ lookup });
+		const id = await addBook(service, writePdf("scan.pdf"));
+		answer(lookUp("search_book", { query: "Stokes" }, "s1"));
+		answer(lookUp("view_pages", { pages: "12-13, 99" }, "v1"));
+		answer("It is stated on page 12 (p. 12).");
+		const reply = (await readAll(await service.ask(id, openAsk()))).at(-1)!.thread!.messages.at(-1)!;
+		assert.deepEqual(calls, ["search:Stokes", "images:12,13"]);
+		assert.deepEqual(reply.pages, [12, 13]);
+		assert.ok(JSON.stringify(contexts[1]).includes("no searchable text"));
+		// Opening page + region, then the two viewed pages.
+		assert.equal(JSON.stringify(contexts[2]).split('"type":"image"').length - 1, 4);
+		assert.ok(JSON.stringify(contexts[2]).includes("PDF page 13:"));
+	});
+
+	it("answers from the page alone when the book cannot be consulted", async () => {
+		const { service, answer, contexts } = setup({ lookup: null });
+		const id = await addBook(service, writePdf("alone.pdf"));
+		answer("From the page.");
+		const reply = (await readAll(await service.ask(id, openAsk()))).at(-1)!.thread!.messages.at(-1)!;
+		assert.equal(reply.text, "From the page.");
+		assert.equal(reply.pages, undefined);
+		assert.ok(!JSON.stringify(contexts[0]).includes("+LOOKUP"));
+		assert.ok(!JSON.stringify(contexts[0]).includes("search_book"));
+	});
+
+	it("withdraws the tools after six lookup rounds so the companion must answer", async () => {
+		const { service, answer, contexts } = setup();
+		const id = await addBook(service, writePdf("rounds.pdf"));
+		for (let round = 0; round < 6; round++) answer(lookUp("search_book", { query: `term ${round}` }, `s${round}`));
+		answer("Answering with what I have.");
+		const reply = (await readAll(await service.ask(id, openAsk()))).at(-1)!.thread!.messages.at(-1)!;
+		assert.equal(reply.text, "Answering with what I have.");
+		assert.equal(contexts.length, 7);
+		assert.ok(JSON.stringify(contexts[5]).includes("read_pages"));
+		assert.ok(!JSON.stringify(contexts[6]).includes("Extracted text of pages of this book"));
+	});
+});
+
+describe("book service: the learner explains it themselves", () => {
+	it("stores the mode and frames the text as an explanation to check", async () => {
+		const { service, answer, contexts } = setup({ lookup: null });
+		const id = await addBook(service, writePdf("explain.pdf"));
+		answer("Right that the sequence is bounded. Which property makes the nested cubes shrink?");
+		const thread = (await readAll(await service.ask(id, { ...openAsk("It is Cauchy because the cubes are nested."), mode: "explain" }))).at(-1)!.thread!;
+		assert.equal(thread.mode, "explain");
+		assert.equal(service.get(id)!.book.threads[0]!.mode, "explain");
+		const sent = JSON.stringify(contexts[0]);
+		assert.ok(sent.includes("The learner's own explanation of the selected region"));
+		assert.ok(!sent.includes("The learner's question about the selected region"));
+		// An ordinary question carries no mode.
+		answer("An answer.");
+		const asked = (await readAll(await service.ask(id, openAsk()))).at(-1)!.thread!;
+		assert.equal(asked.mode, undefined);
+		assert.ok(JSON.stringify(contexts[1]).includes("The learner's question about the selected region"));
+	});
+
+	it("validates the mode and tells the companion how to check an explanation", () => {
+		const base = { page: 1, region: REGION, crop: { mimeType: "image/png", data: PNG }, text: "because" };
+		const explained = parseBookAskInput({ ...base, mode: "explain" });
+		assert.equal(explained.kind === "open" && explained.mode, "explain");
+		const asked = parseBookAskInput({ ...base, mode: "ask" });
+		assert.equal(asked.kind === "open" && asked.mode, undefined);
+		assert.throws(() => parseBookAskInput({ ...base, mode: "solve" }), BookInputError);
+		assert.match(composeBookReaderInstructions(), /## When the learner explains it themselves/);
+		assert.match(composeBookReaderInstructions(), /Never certify a whole proof as correct/);
+	});
+});
+
+describe("book service: the theorem bank", () => {
+	const save = { page: 3, region: REGION, crop: { mimeType: "image/png" as const, data: PNG }, pageImage: { mimeType: "image/png" as const, data: PNG_2 } };
+	type Saved = { entry: { id: string; kind: string; label: string; title: string; statement: string; due: string; intervalDays: number; cropImage: string; reviews: unknown[] }; described: boolean };
+
+	it("saves a region, titled and transcribed by the model, due the next day", async () => {
+		const { service } = setup();
+		const id = await addBook(service, writePdf("bank.pdf"));
+		const res = await service.addEntry(id, save);
+		assert.equal(res.status, 201);
+		const { entry, described } = await res.json() as Saved;
+		assert.equal(described, true);
+		assert.match(entry.id, /^be_/);
+		assert.deepEqual([entry.kind, entry.label, entry.title], ["definition", "Definition 2.8", "Field"]);
+		assert.match(entry.statement, /commutative ring/);
+		assert.equal(entry.intervalDays, 1);
+		const hours = (Date.parse(entry.due) - Date.now()) / 3_600_000;
+		assert.ok(hours > 23 && hours <= 24);
+		assert.equal(service.image(id, entry.cropImage).status, 200);
+		const summary = service.list().find((book) => book.id === id)!;
+		assert.deepEqual([summary.entryCount, summary.dueCount], [1, 0]);
+	});
+
+	it("still saves the entry, untitled, when the model is missing or returns nonsense", async () => {
+		const broken = setup({ describe: () => { throw new Error("upstream 500"); } });
+		const id = await addBook(broken.service, writePdf("bank-broken.pdf"));
+		const failed = await (await broken.service.addEntry(id, save)).json() as Saved;
+		assert.equal(failed.described, false);
+		assert.deepEqual([failed.entry.kind, failed.entry.label, failed.entry.title, failed.entry.statement], ["other", "", "", ""]);
+		const nonsense = setup({ describe: () => ({ kind: "poem", label: 7, title: "  Cauchy   sequences ", statement: null }) });
+		const odd = await (await nonsense.service.addEntry(id, save)).json() as Saved;
+		assert.deepEqual([odd.entry.kind, odd.entry.label, odd.entry.title], ["other", "", "Cauchy sequences"]);
+		const absent = setup();
+		absent.refuse(Response.json({ error: "No model configured" }, { status: 503 }));
+		const unmodelled = await absent.service.addEntry(id, save);
+		assert.equal(unmodelled.status, 201);
+		assert.equal((await unmodelled.json() as Saved).described, false);
+		assert.equal(broken.service.get(id)!.book.entries!.length, 3);
+	});
+
+	it("checks a statement recalled from memory against the saved region, without looking anything up", async () => {
+		const { service, answer, contexts } = setup();
+		const id = await addBook(service, writePdf("bank-recall.pdf"));
+		const { entry } = await (await service.addEntry(id, save)).json() as Saved;
+		answer("You dropped that the identity must be nonzero.\n\nVerdict: partial");
+		const thread = (await readAll(await service.ask(id, { kind: "recall", entryId: entry.id, text: "A commutative ring where every nonzero element has an inverse." }))).at(-1)!.thread!;
+		assert.deepEqual([thread.mode, thread.entryId, thread.page, thread.cropImage], ["recall", entry.id, 3, entry.cropImage]);
+		assert.deepEqual(thread.region, REGION);
+		const sent = JSON.stringify(contexts[0]);
+		assert.ok(sent.includes('state from memory: \\"Definition 2.8 — Field\\"'));
+		assert.ok(sent.includes("without seeing the page"));
+		assert.ok(!sent.includes("+LOOKUP"));
+		assert.equal(sent.split('"type":"image"').length - 1, 2);
+		assert.equal((await service.ask(id, { kind: "recall", entryId: "be_x_00000000", text: "x" })).status, 404);
+	});
+
+	it("reschedules from the learner's own verdict, once per recall", async () => {
+		const { service } = setup();
+		const id = await addBook(service, writePdf("bank-review.pdf"));
+		const { entry } = await (await service.addEntry(id, save)).json() as Saved;
+		const days = (iso: string) => Math.round((Date.parse(iso) - Date.now()) / 86_400_000);
+		const got = (await service.reviewEntry(id, entry.id, { rating: "got", threadId: "bt_a_00000001" }).json() as Saved).entry;
+		assert.deepEqual([got.intervalDays, days(got.due), got.reviews.length], [3, 3, 1]);
+		// The same recall rated again changes nothing.
+		const again = (await service.reviewEntry(id, entry.id, { rating: "got", threadId: "bt_a_00000001" }).json() as Saved).entry;
+		assert.deepEqual([again.intervalDays, again.reviews.length], [3, 1]);
+		const partly = (await service.reviewEntry(id, entry.id, { rating: "partly", threadId: "bt_a_00000002" }).json() as Saved).entry;
+		assert.deepEqual([partly.intervalDays, days(partly.due)], [2, 2]);
+		const missed = (await service.reviewEntry(id, entry.id, { rating: "missed" }).json() as Saved).entry;
+		assert.equal(missed.intervalDays, 0);
+		assert.ok(Date.parse(missed.due) - Date.now() < 11 * 60_000);
+		assert.equal(service.reviewEntry(id, "be_x_00000000", { rating: "got" }).status, 404);
+		assert.equal(core.nextEntrySchedule({ intervalDays: 150 }, "got", new Date()).intervalDays, 180);
+		assert.equal(core.isEntryDue({ due: new Date(Date.now() - 1000).toISOString() }, new Date()), true);
+	});
+
+	it("corrects and deletes an entry, keeping the images its recall threads still use", async () => {
+		const { service, answer } = setup();
+		const id = await addBook(service, writePdf("bank-edit.pdf"));
+		const { entry } = await (await service.addEntry(id, save)).json() as Saved;
+		const fixed = (await service.updateEntry(id, entry.id, { label: "Definition 2.9", kind: "theorem" }).json() as Saved).entry;
+		assert.deepEqual([fixed.label, fixed.kind, fixed.title], ["Definition 2.9", "theorem", "Field"]);
+		answer("This matches the book's statement.");
+		await readAll(await service.ask(id, { kind: "recall", entryId: entry.id, text: "A field is…" }));
+		assert.equal(service.deleteEntry(id, entry.id).status, 200);
+		assert.deepEqual(service.get(id)!.book.entries, []);
+		assert.equal(service.image(id, entry.cropImage).status, 200);
+		assert.equal(service.deleteEntry(id, entry.id).status, 404);
+		assert.equal(service.updateEntry(id, entry.id, { title: "x" }).status, 404);
+	});
+
+	it("validates bank input", () => {
+		const body = { page: 2, region: REGION, crop: { mimeType: "image/png", data: PNG } };
+		assert.equal(core.parseBookEntryInput(body).page, 2);
+		assert.throws(() => core.parseBookEntryInput({ ...body, crop: undefined }), BookInputError);
+		assert.deepEqual(core.parseBookEntryUpdate({ title: "  Rings   and fields " }), { title: "Rings and fields" });
+		assert.throws(() => core.parseBookEntryUpdate({}), BookInputError);
+		assert.throws(() => core.parseBookEntryUpdate({ kind: "poem" }), BookInputError);
+		assert.deepEqual(core.parseBookEntryReview({ rating: "got", threadId: "bt_a_00000001" }), { rating: "got", threadId: "bt_a_00000001" });
+		assert.throws(() => core.parseBookEntryReview({ rating: "perfect" }), BookInputError);
+		assert.deepEqual(parseBookAskInput({ entryId: "be_a_00000001", text: "from memory" }), { kind: "recall", entryId: "be_a_00000001", text: "from memory" });
+		assert.equal(core.bookEntryName({ label: "", title: "", page: 12 }), "Saved statement, page 12");
+		assert.match(composeBookReaderInstructions(), /## When the learner recalls a statement from memory/);
+	});
+});
+
+describe("book service: notes", () => {
+	type Noted = { note: { id: string; page: number; text: string; images: string[]; createdAt: string; updatedAt: string } };
+	const picture = { mimeType: "image/png" as const, data: PNG };
+
+	it("pins an empty note, then takes text and pictures", async () => {
+		const { service } = setup();
+		const id = await addBook(service, writePdf("notes.pdf"));
+		const created = service.addNote(id, { page: 2, region: REGION });
+		assert.equal(created.status, 201);
+		const { note } = await created.json() as Noted;
+		assert.match(note.id, /^bn_/);
+		assert.deepEqual([note.page, note.text, note.images], [2, "", []]);
+		const written = (await service.updateNote(id, note.id, { text: "Compare with $\\ell^2$.", addImages: [picture] }).json() as Noted).note;
+		assert.equal(written.text, "Compare with $\\ell^2$.");
+		assert.equal(written.images.length, 1);
+		assert.equal(service.image(id, written.images[0]!).status, 200);
+		// The same picture added again is still one picture.
+		const again = (await service.updateNote(id, note.id, { addImages: [picture] }).json() as Noted).note;
+		assert.deepEqual(again.images, written.images);
+		assert.equal(again.text, written.text);
+		assert.equal(service.list().find((book) => book.id === id)!.noteCount, 1);
+	});
+
+	it("removes a picture and its bytes, and deletes a note", async () => {
+		const { service } = setup();
+		const id = await addBook(service, writePdf("notes-remove.pdf"));
+		const { note } = await service.addNote(id, { page: 1, region: REGION }).json() as Noted;
+		const withPicture = (await service.updateNote(id, note.id, { addImages: [picture, { mimeType: "image/png", data: PNG_2 }] }).json() as Noted).note;
+		assert.equal(withPicture.images.length, 2);
+		const trimmed = (await service.updateNote(id, note.id, { removeImages: [withPicture.images[0]!] }).json() as Noted).note;
+		assert.deepEqual(trimmed.images, [withPicture.images[1]]);
+		assert.equal(service.image(id, withPicture.images[0]!).status, 404);
+		assert.equal(service.deleteNote(id, note.id).status, 200);
+		assert.equal(service.image(id, withPicture.images[1]!).status, 404);
+		assert.deepEqual(service.get(id)!.book.notes, []);
+		assert.equal(service.deleteNote(id, note.id).status, 404);
+		assert.equal(service.updateNote(id, note.id, { text: "x" }).status, 404);
+		assert.equal(service.addNote("book_x_00000000", { page: 1, region: REGION }).status, 404);
+	});
+
+	it("refuses bytes that are not a picture, and more pictures than a note holds", async () => {
+		const { service } = setup();
+		const id = await addBook(service, writePdf("notes-limits.pdf"));
+		const { note } = await service.addNote(id, { page: 1, region: REGION }).json() as Noted;
+		assert.equal(service.updateNote(id, note.id, { addImages: [{ mimeType: "image/png", data: Buffer.from("not an image").toString("base64") }] }).status, 400);
+		assert.deepEqual(service.get(id)!.book.notes![0]!.images, []);
+	});
+
+	it("validates note input", () => {
+		assert.deepEqual(core.parseBookNoteInput({ page: 3, region: REGION }), { page: 3, region: REGION });
+		assert.throws(() => core.parseBookNoteInput({ page: 0, region: REGION }), BookInputError);
+		assert.deepEqual(core.parseBookNoteUpdate({ text: "" }), { text: "" });
+		assert.throws(() => core.parseBookNoteUpdate({}), BookInputError);
+		assert.throws(() => core.parseBookNoteUpdate({ text: "x".repeat(core.BOOK_NOTE_MAX_CHARS + 1) }), BookInputError);
+		assert.throws(() => core.parseBookNoteUpdate({ addImages: [] }), BookInputError);
+		assert.throws(() => core.parseBookNoteUpdate({ addImages: Array.from({ length: core.BOOK_NOTE_MAX_IMAGES_PER_REQUEST + 1 }, () => picture) }), BookInputError);
+		assert.throws(() => core.parseBookNoteUpdate({ removeImages: ["nope"] }), BookInputError);
+	});
+});
+
+describe("book service: brain teasers", () => {
+	it("opens a teaser with no words from the learner, and tells the model to pose one", async () => {
+		const { service, answer, contexts } = setup();
+		const id = await addBook(service, writePdf("teaser.pdf"));
+		const input = parseBookAskInput({ mode: "teaser", page: 1, region: REGION, crop: { mimeType: "image/png", data: PNG } });
+		assert.equal(input.kind, "open");
+		assert.deepEqual([(input as { mode?: string }).mode, (input as { text: string }).text], ["teaser", core.BOOK_TEASER_REQUEST]);
+		answer("Drop boundedness: which sequence in $\\mathbb{R}$ has no convergent subsequence?");
+		const thread = (await readAll(await service.ask(id, input))).at(-1)!.thread!;
+		assert.equal(thread.mode, "teaser");
+		assert.deepEqual(thread.messages.map((message) => message.role), ["user", "assistant"]);
+		const sent = JSON.stringify(contexts[0]);
+		assert.ok(sent.includes("asks for a brain teaser about the selected region"));
+		assert.ok(sent.includes(core.BOOK_TEASER_REQUEST));
+		// The learner's answer is an ordinary follow-up in the same thread.
+		answer("Right: $x_k = k$.");
+		const followed = (await readAll(await service.ask(id, { kind: "follow-up", threadId: thread.id, text: "x_k = k" }))).at(-1)!.thread!;
+		assert.equal(followed.messages.length, 4);
+	});
+
+	it("still needs words for a question, and knows only its three modes", () => {
+		const body = { page: 1, region: REGION, crop: { mimeType: "image/png", data: PNG } };
+		assert.throws(() => parseBookAskInput(body), BookInputError);
+		assert.throws(() => parseBookAskInput({ ...body, mode: "explain" }), BookInputError);
+		assert.throws(() => parseBookAskInput({ ...body, mode: "riddle", text: "x" }), BookInputError);
+		assert.equal((parseBookAskInput({ ...body, mode: "teaser", text: " about the hypotheses " }) as { text: string }).text, "about the hypotheses");
+		assert.match(composeBookReaderInstructions(), /## When the learner asks for a brain teaser/);
+	});
+});
+
+describe("book service: courses", () => {
+	const course = "folder_3f2a9c1e-0000-4000-8000-000000000001";
+
+	it("files a book under a course when it is added, and when it already exists", async () => {
+		const { service } = setup();
+		const file = writePdf("course.pdf");
+		const added = await service.add({ path: file, courseId: course }).json() as { book: { id: string; courseId?: string } };
+		assert.equal(added.book.courseId, course);
+		const other = "folder_3f2a9c1e-0000-4000-8000-000000000002";
+		const again = await service.add({ path: file, courseId: other }).json() as { book: { id: string; courseId?: string }; existing: boolean };
+		assert.deepEqual([again.existing, again.book.id, again.book.courseId], [true, added.book.id, other]);
+		// Added again from the plain library, it stays where it was filed.
+		assert.equal((await service.add({ path: file }).json() as { book: { courseId?: string } }).book.courseId, other);
+	});
+
+	it("moves a book between courses and out of any", async () => {
+		const { service } = setup();
+		const id = await addBook(service, writePdf("course-move.pdf"));
+		assert.equal(service.list().find((book) => book.id === id)!.courseId, undefined);
+		assert.equal((await service.update(id, { courseId: course }).json() as { book: { courseId?: string } }).book.courseId, course);
+		assert.equal(service.get(id)!.book.courseId, course);
+		const out = await service.update(id, { courseId: null }).json() as { book: { courseId?: string } };
+		assert.equal(out.book.courseId, undefined);
+		assert.ok(!("courseId" in service.get(id)!.book));
+	});
+
+	it("reads a course as a top-level folder: its sessions at any depth, the books filed under it", () => {
+		const at = "2026-11-01T00:00:00.000Z";
+		const [algebra, sheets, analysis, gone] = ["folder_a", "folder_a1", "folder_b", "folder_gone"];
+		const directory: SourceDirectory = {
+			organization: {
+				version: 1,
+				folders: [
+					{ id: algebra, name: "Algebra", parentId: null, createdAt: at },
+					{ id: sheets, name: "Problem sheets", parentId: algebra, createdAt: at },
+					{ id: analysis, name: "Analysis", parentId: null, createdAt: at },
+				],
+				placements: { s1: { folderId: sheets }, s2: { folderId: analysis }, s4: { folderId: algebra }, n1: { folderId: algebra } },
+			},
+			sources: [
+				{ id: "s1", kind: "chat", chatKind: "practice", label: "Sheet 3", createdAt: "2026-11-03T00:00:00.000Z" },
+				{ id: "s2", kind: "chat", chatKind: "teach", label: "Compactness", createdAt: at },
+				{ id: "s3", kind: "chat", chatKind: "teach", label: "Loose session", createdAt: at },
+				{ id: "s4", kind: "chat", chatKind: "teach", label: "Groups", createdAt: "2026-11-02T00:00:00.000Z" },
+				// Imported notes are not sessions.
+				{ id: "n1", kind: "notes", label: "notes.md", createdAt: at },
+			],
+		};
+		const book = (id: string, title: string, courseId: string | undefined, dueCount: number): BookSummary => ({
+			id, title, path: `C:/${id}.pdf`, addedAt: at, threadCount: 0, highlightCount: 0, entryCount: dueCount + 1, dueCount, noteCount: 0, available: true,
+			...(courseId ? { courseId } : {}),
+		});
+		const views = courseViews(directory, [book("b1", "Lecture 10", algebra, 2), book("b2", "Lecture 2", sheets, 1), book("b3", "Stray", gone, 5), book("b4", "Unfiled", undefined, 0)]);
+		assert.deepEqual(views.list(), [
+			{ id: algebra, name: "Algebra", bookCount: 2, sessionCount: 2, entryCount: 5, dueCount: 3 },
+			{ id: analysis, name: "Analysis", bookCount: 0, sessionCount: 1, entryCount: 0, dueCount: 0 },
+		]);
+		const detail = views.get(algebra)!;
+		// Slides sort by their number, not as text; sessions newest first.
+		assert.deepEqual(detail.books.map((entry) => entry.title), ["Lecture 2", "Lecture 10"]);
+		assert.deepEqual(detail.sessions.map((session) => [session.id, session.kind]), [["s1", "practice"], ["s4", "teach"]]);
+		assert.deepEqual(detail.unfiled.map((session) => session.id), ["s3"]);
+		// A subfolder is part of its course, not a course of its own.
+		assert.equal(views.get(sheets), null);
+		assert.equal(views.get(gone), null);
+	});
+
+	it("validates a course id", () => {
+		assert.equal(core.parseBookUpdateInput({ courseId: course }).courseId, course);
+		assert.equal(core.parseBookUpdateInput({ courseId: null }).courseId, null);
+		assert.throws(() => core.parseBookUpdateInput({ courseId: "algebra" }), BookInputError);
+		assert.throws(() => core.parseBookAddInput({ path: "C:/a.pdf", courseId: "../x" }), BookInputError);
+		assert.equal(core.parseBookAddInput({ path: "C:/a.pdf", courseId: null }).courseId, undefined);
+	});
+});
+
+describe("book service: highlights", () => {
+	it("marks, recolors and removes a region", async () => {
+		const { service } = setup();
+		const id = await addBook(service, writePdf("highlights.pdf"));
+		const created = service.addHighlight(id, { page: 2, region: REGION, color: "yellow" });
+		assert.equal(created.status, 201);
+		const { highlight } = await created.json() as { highlight: { id: string; color: string; page: number } };
+		assert.match(highlight.id, /^bh_/);
+		assert.equal(highlight.page, 2);
+		assert.deepEqual(service.get(id)!.book.highlights!.map((entry) => entry.color), ["yellow"]);
+		assert.equal(service.list().find((book) => book.id === id)!.highlightCount, 1);
+		// The same region in the same ink is the same highlight, not a second one.
+		const repeated = service.addHighlight(id, { page: 2, region: REGION, color: "yellow" });
+		assert.equal(repeated.status, 200);
+		assert.equal((await repeated.json() as { highlight: { id: string } }).highlight.id, highlight.id);
+		assert.equal(service.get(id)!.book.highlights!.length, 1);
+		const recolored = await service.updateHighlight(id, highlight.id, "blue").json() as { highlight: { color: string } };
+		assert.equal(recolored.highlight.color, "blue");
+		assert.equal(service.get(id)!.book.highlights![0]!.color, "blue");
+		assert.equal(service.deleteHighlight(id, highlight.id).status, 200);
+		assert.deepEqual(service.get(id)!.book.highlights, []);
+	});
+
+	it("refuses unknown books and highlights, and malformed input", () => {
+		const { service } = setup();
+		assert.equal(service.addHighlight("book_x_00000000", { page: 1, region: REGION, color: "yellow" }).status, 404);
+		assert.equal(service.updateHighlight("book_x_00000000", "bh_x_00000000", "blue").status, 404);
+		assert.equal(service.deleteHighlight("book_x_00000000", "../x").status, 404);
+		assert.deepEqual(core.parseBookHighlightInput({ page: 4, region: REGION }), { page: 4, region: REGION, color: "yellow" });
+		assert.throws(() => core.parseBookHighlightInput({ page: 4, region: REGION, color: "orange" }), BookInputError);
+		assert.throws(() => core.parseBookHighlightInput({ page: 0, region: REGION }), BookInputError);
+		assert.throws(() => core.parseBookHighlightUpdate({}), BookInputError);
+	});
+});
+
+describe("companion instructions", () => {
+	it("compose the base, the shared appendix and the length rule", () => {
+		const instructions = composeBookReaderInstructions();
+		assert.match(instructions, /## Reading companion/);
+		assert.match(instructions, /## What you can see/);
+		assert.match(composeBookReaderInstructions({}, true), /## Looking things up in the book/);
+		assert.doesNotMatch(composeBookReaderInstructions({}, true), /## What you can see/);
+		assert.match(instructions, /## Voice/);
+		assert.match(instructions, /## Formatting/);
+		assert.ok(instructions.indexOf("## Reading companion") < instructions.indexOf("## Voice"));
+		assert.ok(instructions.trimEnd().endsWith("separate parts."));
+	});
+});

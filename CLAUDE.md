@@ -1,0 +1,143 @@
+# LearnHarness fork: working context
+
+This file is the handover for a new session. `AGENTS.md` also applies (read the Next docs in `node_modules/next/dist/docs/` before writing Next code). Where the two differ on asking questions, the section "How the owner wants to work" below is the owner's own later instruction.
+
+Last updated: 2026-11-28.
+
+## What this is
+
+A personal fork of LearnHarness (`origin`: `github.com/Multigamess/learnharness`; upstream project: `amosblomqvist/learnharness`, not configured as a remote). LearnHarness is a local learning app: Next.js 16 App Router plus an Electron shell, React 19, Tailwind 4, with model calls through pi-ai / pi-agent-core.
+
+The owner is an advanced maths and physics student and engineer, now focused on AI, aiming at a PhD in applied maths / AI. The goal of the fork: make the app the place where they study books (PDFs) and become very strong in maths, and have it open them to new fields.
+
+What the fork adds is the **Library**: read a PDF in the app, select a region of a page, and ask about it, explain it, get a brain teaser on it, highlight it, pin a note to it, or save it to a theorem bank to recall from memory. Books and sessions are grouped into **courses**.
+
+## How the owner wants to work
+
+- **Build first, adjust after.** Their words: "Try to build the app, and we adjust after." Ask only the few decisions that are expensive to undo, state the defaults you chose, build, and show it running. Do not run a long design interview.
+- **Reply in the language of their latest message** (French or English). Code, comments and docs stay in English. Interface text is written in English in the code and wrapped in `t()`; its French goes in `src/core/i18n/fr.ts` (see "Interface language" below).
+- **Nothing is committed yet, by design.** Commit or push only when asked. If asked while on `main`, branch first.
+- **Show it running.** They watch and use the browser tab while you test: they scroll, click and rate things. Do not read their actions as app bugs, and do not leave hacks or test state in a tab.
+- **Real model calls spend their Claude subscription quota.** The model slots use the Claude Code provider (Strong: opus, Cheap: haiku, Vision: sonnet). Keep real test calls to one or two per feature; use the faux provider in tests.
+- **Secrets:** never type, read or repeat API keys or passwords; never read `auth.json` or `*-credentials.json`. If they paste a key in chat, do not use or repeat it, and tell them to revoke it. They enter keys themselves in Settings.
+
+## Commands (Windows 11, Node 24, Git Bash available)
+
+| Task | Command |
+| --- | --- |
+| Setup after checkout | `npm ci`, then `npm run plugins:setup` (without it `tsc` reports about a hundred plugin errors) |
+| Run | `npm run dev`, then http://localhost:3000 |
+| Typecheck | `npx tsc --noEmit` (about 35 s) |
+| Lint | `npx eslint <paths>` |
+| Book tests | From Git Bash: `LH_DATA_DIR=<scratch>/test-data LH_AUTH_FILE=<scratch>/test-auth.json npx tsx --test "tests/books.test.ts"` |
+
+Rules that came from real incidents:
+
+- **Never run tests against the live profile.** Several upstream test files write sessions, jobs and graph files into the default `data/`, which is the owner's real data. Always set `LH_DATA_DIR` and `LH_AUTH_FILE` to scratch paths. The whole suite needs quoted globs (`"tests/*.test.ts" "tests/*.test.tsx"`) or the Windows command line is too long. About 40 upstream tests fail on clean HEAD on this machine (CRLF, permissions, symlinks); compare against that baseline.
+- **Restart the dev server after editing `src/server/*` or `src/agent/*`.** The services (`books`, `sideChats`) are singletons on `globalThis`; hot reload keeps the old code answering.
+- **Stopping the dev server:** stopping the npm task leaves the Next process on port 3000. Find the PID with `netstat -ano | grep ":3000 "` and run `taskkill //PID <pid> //T //F`.
+- **Reload loop after a forced kill:** if every page reloads endlessly (console repeats "[HMR] connected / [Fast Refresh] rebuilding", nothing hydrates), the Turbopack cache is damaged. Stop the server, delete only `.next/dev/cache/turbopack`, restart.
+- **Never delete a tree that contains junctions into the repo** (`git worktree remove --force`, `rm -rf`). It once followed a `node_modules` junction and wiped packages. Recovery: kill the server, `npm ci`, `npm run plugins:setup`.
+- **Edit the running app's files atomically.** The owner's tab hot-reloads on every save; a half-applied multi-file change throws in their tab. For a change that spans files, prepare all edits, check them, then write them together.
+- `react-hooks/...` ESLint disable comments are themselves lint errors here (the plugin is not installed).
+- In `next dev`, the first request to a route compiles it and can take 1 to 3 seconds.
+
+## Architecture rules
+
+Import law, enforced by ESLint:
+
+- `components/**` imports only `@/src/core`.
+- `app/**` imports `@/src/core` and `@/src/server`.
+- `src/core` is pure (types, validation, no I/O).
+- `src/agent` never imports server or store code.
+- Stores sit behind ports declared in `src/core/ports.ts` and are wired in `src/server/stores.ts`.
+
+Next 16 specifics: route `params` are Promises; `proxy.ts` replaces middleware; Next strips `Content-Length` from route responses.
+
+## The Library: where things are
+
+User and developer guide: `docs/library.md`. Keep it current when behaviour changes.
+
+| Area | File |
+| --- | --- |
+| Types, validation, recall scheduling | `src/core/books.ts` |
+| File storage | `src/store/books.ts` |
+| Service (library, PDF bytes, threads, highlights, bank) | `src/server/books.ts` |
+| Book text index, search, page rendering for lookups | `src/server/book-lookup.ts` |
+| Model call, lookup tools, instructions | `src/agent/book-reader.ts` |
+| pdf.js asset allowlist | `src/server/pdfjs-assets.ts` |
+| Courses (folders and books read as one view, no storage of its own) | `src/server/courses.ts` |
+| Routes | `app/api/books/**`, `app/api/courses/**`, `app/library/**` (reader `[id]`, course page `course/[id]`), `app/pdfjs/[...file]` |
+| Reader UI | `components/library/` (`book-reader.tsx`, `pdf-page.tsx`, `thread-panel.tsx`, `use-book-threads.ts`, `pdf.ts`, `images.ts`, `library-screen.tsx`, `course-screen.tsx`, `pick-pdf.tsx`) |
+| Tests | `tests/books.test.ts` (49 tests, faux provider). It sets its own temp data folder before importing anything that loads the config: add server imports there as late `await import(...)`, never as static imports. |
+
+Touch points in upstream files (expect merge work when pulling upstream): `components/sidebar.tsx`, `docs/README.md`, `next.config.ts`, `src/core/index.ts`, `src/core/ports.ts`, `src/server/index.ts`, `src/server/stores.ts`, `tests/provider-tracing.test.ts`.
+
+### Decisions the owner made
+
+- Built in core, additively; not as a plugin.
+- A Library door in the sidebar, a library page, a reader page with the panel docked right.
+- Books are referenced by path with a fingerprint; the PDF is never copied.
+- Selection is by region (drag a rectangle, sent to the model as an image), not by text.
+- On 2026-11-28 they asked for three more things, built the same day with these defaults of mine (not yet confirmed by them): notes with pictures pinned to a region; brain teasers as a one-click thread; a course as the existing top-level session folder plus a `courseId` on books, shown in the Library instead of a new sidebar door.
+
+### What is built
+
+- **Reader:** pdf.js in the browser, pages drawn on demand, the file loaded in ranges through a custom transport (`openBookPdf`), outline, zoom, saved reading position.
+- **Ask:** a thread pinned to a region. The model gets the region image, the page image, nearby text and the thread.
+- **Lookup:** the companion can search the book's text, read pages and view pages as images (up to 6 rounds), and cites pages as (p. N).
+- **Explain:** the learner writes their own explanation; the companion names the first gap and asks a repair question. It never certifies a proof.
+- **Highlights:** four colors, by region.
+- **Theorem bank:** Save a region; the model files it (kind, label, title, LaTeX statement). Recall shows only the name and masks the statement on the page; the companion compares as mathematics and suggests a verdict; the learner's own rating reschedules it (got: gap ×2.5 up to 180 days; partly: gap ÷2, at least 1 day; missed: 10 minutes). New entries are due the next day.
+
+- **Brain teasers:** one click on a selection, or the lightbulb in the top bar for the whole page. The companion poses one small intuition problem and then checks the learner's answer in the same thread.
+- **Notes:** a remark pinned to a region: Markdown with LaTeX, saved as typed (the reader owns the debounce), plus pasted, dropped or picked pictures re-encoded in the browser. Never sent to a model. An empty note is discarded on leaving it.
+- **Courses:** the Library lists the top-level session folders as courses; a course page shows its PDFs and its sessions. Creating, renaming and filing sessions go through the existing `POST /api/graph/sources`; books carry `courseId`.
+
+Thread modes: absent (ask), `"explain"`, `"recall"` (with `entryId`), `"teaser"`. Asks stream as NDJSON events: `thread | text | activity | done | error`. Answers are server-owned runs and continue if the page is left.
+
+### Data
+
+Local files under `data/` (git-ignored, no backup, no sync; override with `LH_DATA_DIR`):
+
+- `data/books/<id>/book.json`: the whole record (book, `courseId`, threads, highlights, bank entries with their review history, notes), rewritten on each change.
+- `data/books/<id>/images/<sha256>.png|jpg`: region and page captures and note pictures, stored once per content.
+- `data/books/<id>/text.json`: extracted page text for search.
+
+Known limit: one JSON blob per book, and no cross-book view (for example "everything due across all books") without reading every record.
+
+Books in the owner's library: `Abstract Algebra` (`book_mwzmv3zu_1ec79f43`, their real book) and `sample-book` (`book_mwzms1ft_67d83193`, a 14-page test fixture). The sample PDF lives in a temp folder and may disappear; the app then asks to relocate it. `tests/helpers/tiny-pdf.ts` can generate a new one.
+
+## Interface language (English / French)
+
+Guide: `docs/i18n.md`. The owner asked on 2026-11-28 for a French/English switch and chose **the whole site, in stages**: screens are translated one at a time, each checked.
+
+- Switch: Settings → General → Language, stored as `general.language` in the settings record, server-rendered in `app/layout.tsx`.
+- English is the source and the key: `t("English text")`, `t("page {0} of {1}", [a, b])`, `tn(count, "question", "questions")`, `t("Save##bank")` for a second sense of a word. `t` is a plain function from `components/i18n.tsx`, never called at module scope. Missing French falls back to English.
+- Switching remounts the app under `LocaleProvider`; Settings reopens through a session-storage note.
+- Translated so far: the Library, the reader, course pages, the sidebar, the home prompts. Not yet: chat screens, Settings (apart from the Language row), graph, chains, dictation, activity dock, dialogs, plugins.
+- To translate another screen: `node scripts/i18n-wrap.mjs scan|apply <file>`, fix the listed cases by hand (sentences cut by a value, plurals, single words, module constants), then `node scripts/i18n-keys.mjs` lists the keys still missing from `fr.ts`. `tests/i18n.test.ts` enforces coverage.
+- French style chosen by me, not yet confirmed by the owner: « vous » or the infinitive; bank = banque, recall = restituer, save to the bank = retenir, teaser = énigme, highlight = surlignage, course = cours, teaching = apprentissage, practice = entraînement.
+- The companion follows the learner's own language; with a French interface it also writes one-click teasers and bank titles in French. The teaching and practice agents are not told the interface language.
+- Translating an upstream file makes it diverge from upstream. Translated upstream files so far: `components/sidebar.tsx`, `components/home.tsx`, plus small edits in `app/layout.tsx`, `components/settings/settings-dialog.tsx`, `src/core/settings.ts`, `src/core/settings-resolution.ts`, `src/server/settings-body.ts` and two pinned defaults in `tests/settings.test.ts` and `tests/settings-resolution.test.ts`.
+
+## Current state
+
+- Everything above is uncommitted on `main` (8 modified upstream files, the rest new).
+- Typecheck and lint are clean; `tests/books.test.ts` passes 49 of 49 and `tests/i18n.test.ts` 11 of 11.
+- The owner's settings record is set to French (switched during the browser check on 2026-11-28).
+- Checked in the browser with real model calls on `sample-book`: Save, Recall, verdict, rating; a note with text and a picture; a teaser on a selection; creating a course and filing a book under it.
+- Not yet seen on screen: the companion's suggested rating shown as the primary button; the bookmark button lit while a recall thread is open; the whole-page teaser from the top bar; the selection toolbar's icon-only form on a narrow page; pasting or dropping a picture into a note; a course's session list with real sessions (the owner's profile had none; the logic is unit-tested).
+- `sample-book` holds test content: one bank entry ("Theorem 1.1", rated by the owner), one note with a test picture, one teaser thread.
+- In dev, the Next badge can sit over the top bar's rightmost button (the bank); it can be dragged away.
+
+## What could come next
+
+Candidates, not commitments. Confirm which one the owner wants before building.
+
+1. **Mastery ledger:** what they actually know, from recalls, explanations and practice. Needs the cross-book view noted above.
+2. **Proof problems and timed qualifying-exam mocks.**
+3. **Discovery features**, for the "open the mind" goal: one-sitting field tours, an unlock frontier, a bridge finder between fields, "where does this live?".
+4. Smaller items: a PDF text layer (text selection, copy, find), a book index (numbered definitions and theorems, notation table), the book's own exercises in practice mode, per-chapter knowledge-graph extraction, a review queue across all books, backup or export of `data/books/`.
+5. The next screens to translate, most visible first: the chat screens (`components/chat.tsx`, `question-dock.tsx`, `new-session.tsx`), Settings, the knowledge graph, the activity dock.
+6. Follow-ups to the three features above: starting a session directly inside a course (needs a hook in upstream's session creation); a daily teaser drawn from a course's bank and notes; letting the companion read the learner's notes on a page when asked; slides other than PDF.

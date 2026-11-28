@@ -46,6 +46,9 @@ import {
 import { useAppearance } from "./appearance.tsx";
 import { SettingsSection } from "./controls.tsx";
 import { UpdateSettings } from "./update-settings.tsx";
+import { LanguageSetting } from "./language-setting.tsx";
+import { takeSettingsToReopen } from "@/components/i18n";
+import { DEFAULT_LOCALE } from "@/src/core";
 import { AgentSection, composePromptSwitch } from "./agent-section.tsx";
 import type { ModelsSettings } from "@/src/core";
 import { MENU_CLOSE_EVENT, MENU_OPEN_EVENT } from "@/components/menu-shell";
@@ -126,6 +129,11 @@ export function SettingsDialogProvider({
 	}, [interactions, layerId]);
 	const close = useCallback((): CloseOutcome => { setShow(false); return "closed"; }, []);
 	useEffect(() => window.lh?.onOpenSettings?.((section) => open(section)), [open]);
+	// A language switch remounts the app in the new language: bring Settings back where it was.
+	useEffect(() => {
+		const section = takeSettingsToReopen();
+		if (section) open(section);
+	}, [open]);
 	useEffect(() => {
 		const onPluginSettings = (event: Event) => {
 			const pluginId: unknown = (event as CustomEvent<unknown>).detail;
@@ -489,6 +497,10 @@ export function SettingsDialogBody({
 									title="General"
 									testid="section-general"
 								>
+									<LanguageSetting
+										language={record.general?.language ?? DEFAULT_LOCALE}
+										onChange={(language) => write("general", { ...record.general, language })}
+									/>
 									<UpdateSettings
 										autoUpdate={record.general?.autoUpdate ?? true}
 										onAutoUpdateChange={(on) =>

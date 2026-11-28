@@ -77,6 +77,13 @@ const nextConfig: NextConfig = {
 			"node_modules/@puppeteer/browsers/lib/browser-data/**/*.js",
 			"node_modules/pdfjs-dist/legacy/**/*",
 			"node_modules/pdfjs-dist/standard_fonts/**/*",
+			// The in-app reader (books wave) runs pdf.js in the BROWSER: its worker
+			// and the data files that worker fetches are read from the package at
+			// request time (src/server/pdfjs-assets.ts), invisible to the tracer.
+			"node_modules/pdfjs-dist/build/pdf.worker.min.mjs",
+			"node_modules/pdfjs-dist/cmaps/**/*",
+			"node_modules/pdfjs-dist/wasm/**/*",
+			"node_modules/pdfjs-dist/iccs/**/*",
 			// Wave E (2026-10-10): pdf_render paints via @napi-rs/canvas — its
 			// platform binary (@napi-rs/canvas-<platform>-<arch>) is a dynamic
 			// optional-dep require the tracer cannot see. Builds run per-OS and

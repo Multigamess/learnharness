@@ -33,6 +33,7 @@ import type {
 } from "./contracts.ts";
 import type { UserSettings } from "./settings.ts";
 import type { Theme, ThemeFile } from "./themes.ts";
+import type { BookRecord, BookTextCache } from "./books.ts";
 
 // ─── Plugin sessions — plugin-owned data, separate from core chats ──────────
 
@@ -281,5 +282,38 @@ export interface AuthStore {
 	setAuthVar(name: string, value: string): void;
 	/** Remove one VAR if present (absent = no-op, still a silent success). */
 	deleteAuthVar(name: string): void;
+}
+
+// ─── BookStore — the library (books wave) ───────────────────────────────────
+
+/**
+ * One directory per book under `<data>/books/<id>/`: `book.json` (the
+ * record, threads included) and `images/<sha256>.<ext>` (the regions and
+ * pages the learner asked about). The PDF itself is NOT stored — the record
+ * references it by path. Ids are validated by the adapter, so a crafted id
+ * cannot leave the directory.
+ */
+export interface BookStore {
+	/** Every readable book record; corrupt or newer-format files are skipped. */
+	listBooks(): BookRecord[];
+	/** The full record, or null if unknown id / corrupt file. */
+	getBook(id: string): BookRecord | null;
+	/** Persist a new or changed record (atomic replace). */
+	saveBook(record: BookRecord): void;
+	/** Read-modify-write under one synchronous section. Returns the saved
+	 *  record, or null when the book is unknown. */
+	updateBook(id: string, update: (current: BookRecord) => BookRecord): BookRecord | null;
+	/** Remove the book's directory: record and images. The PDF is untouched. */
+	deleteBook(id: string): void;
+	/** Store image bytes under their SHA-256 identity; returns that id. */
+	saveImage(id: string, bytes: Uint8Array, mimeType: "image/png" | "image/jpeg"): string;
+	/** A stored image, or null when absent. */
+	readImage(id: string, imageId: string): { bytes: Uint8Array; mimeType: "image/png" | "image/jpeg" } | null;
+	/** Remove stored images no thread references any more. */
+	pruneImages(id: string, keep: ReadonlySet<string>): void;
+	/** The book's saved page text, or null when absent or unreadable. */
+	readTextCache(id: string): BookTextCache | null;
+	/** Save the book's page text (rebuildable: a failed write loses nothing). */
+	writeTextCache(id: string, cache: BookTextCache): void;
 }
 
