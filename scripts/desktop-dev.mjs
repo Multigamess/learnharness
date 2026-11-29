@@ -17,6 +17,24 @@ const env = { ...process.env, LH_DEV_URL: process.env.LH_DEV_URL || "http://loca
 // Set by some tooling; it would make Electron start as plain Node.
 delete env.ELECTRON_RUN_AS_NODE;
 
+// The shell gives the server 30 seconds, but `npm run dev` first builds the
+// core plugins, which can take longer on a busy machine. Wait here, with a
+// budget of its own, so the shell's clock starts once the server answers.
+const WAIT_MS = 180_000;
+const started = Date.now();
+for (;;) {
+	try {
+		await fetch(env.LH_DEV_URL, { signal: AbortSignal.timeout(5_000) });
+		break; // any HTTP answer: Next's error pages must stay visible too
+	} catch {
+		if (Date.now() - started > WAIT_MS) {
+			console.error(`The development server ${env.LH_DEV_URL} did not answer within ${WAIT_MS / 1000} s.`);
+			process.exit(1);
+		}
+		await new Promise((resolve) => setTimeout(resolve, 500));
+	}
+}
+
 const child = spawn(electron, ["."], { cwd: root, env, stdio: "inherit" });
 child.on("error", (error) => {
 	console.error(`Could not start Electron: ${error.message}`);
