@@ -18,6 +18,8 @@ import { t } from "@/components/i18n";
 /** A drag shorter than this, in CSS pixels, is a click, not a selection. */
 const MIN_DRAG_PX = 8;
 const MARKER_SPACING_PX = 28;
+/** A drawn page waits this long after its last change of size before it is drawn again. */
+const REDRAW_DELAY_MS = 150;
 /** The toolbar with every label, and with icons only for all but Ask on a narrow page. */
 // Sized for the longer of the two languages: the French labels are the wide ones.
 const TOOLBAR_WIDTH_PX = 620;
@@ -138,7 +140,7 @@ export const PdfPage = memo(function PdfPage({ doc, pageNumber, width, size, vis
 		if (!visible || !target) return;
 		let cancelled = false;
 		let task: { cancel: () => void; promise: Promise<unknown> } | undefined;
-		void (async () => {
+		const draw = async () => {
 			try {
 				const page = await doc.getPage(pageNumber);
 				if (cancelled) return;
@@ -159,9 +161,14 @@ export const PdfPage = memo(function PdfPage({ doc, pageNumber, width, size, vis
 			} catch (error) {
 				if (!cancelled && (error as { name?: string } | null)?.name !== "RenderingCancelledException") setFailed(true);
 			}
-		})();
+		};
+		// A page already drawn shows its picture stretched to the new size and is redrawn once
+		// the size settles: a pinch changes the size every frame, and each redraw would be cancelled.
+		const timer = target.firstChild ? setTimeout(() => void draw(), REDRAW_DELAY_MS) : undefined;
+		if (!timer) void draw();
 		return () => {
 			cancelled = true;
+			clearTimeout(timer);
 			task?.cancel();
 		};
 	}, [doc, pageNumber, visible, width, onSize]);

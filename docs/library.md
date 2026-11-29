@@ -34,6 +34,8 @@ The path passes the same guard as other learner files: known credential and priv
 
 The reader opens at the page you last read. The top bar has the page field (type a number, press Enter), zoom, the table of contents, and the questions panel.
 
+Pinch on a touchpad, or hold Ctrl and turn the mouse wheel, to zoom the PDF between 50 % and 300 % around the pointer: the point under it stays where it is. Over the PDF this zooms the PDF, not the whole window. During the gesture the pages stretch their current picture, then redraw sharply a moment after it ends.
+
 ### Contents read from the printed contents page
 
 Many PDFs print a table of contents but carry no bookmarks. For those, the app reads the printed one, so the Contents list still works:

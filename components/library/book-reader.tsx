@@ -35,6 +35,12 @@ const FIT_MIN_PX = 320;
  *  questions dock under the PDF and the contents list floats over it. */
 const WIDE_READER_PX = 1000;
 const ZOOM_STEPS = [0.5, 0.67, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
+const ZOOM_MIN = ZOOM_STEPS[0] ?? 0.5;
+const ZOOM_MAX = ZOOM_STEPS[ZOOM_STEPS.length - 1] ?? 3;
+/** Zoom per pixel of wheel travel when pinching. A touchpad pinch sends a few pixels per
+ *  event; one notch of a mouse wheel (with Ctrl) is capped so it moves one modest step. */
+const PINCH_SPEED = 0.01;
+const PINCH_EVENT_CAP_PX = 25;
 const NO_THREADS: readonly BookThread[] = [];
 const NO_HIGHLIGHTS: readonly BookHighlight[] = [];
 const NO_ENTRIES: readonly BookEntry[] = [];
@@ -176,6 +182,12 @@ export function BookReader({ bookId }: { bookId: string }) {
 	const [currentPage, setCurrentPage] = useState(1);
 	/** Where the reader is, as a page and a fraction of it: survives zoom and resize. */
 	const anchor = useRef<{ page: number; offset: number } | null>(null);
+	const zoomRef = useRef(zoom);
+	zoomRef.current = zoom;
+	/** The zoom a pinch has asked for and the screen has not shown yet. */
+	const pinchZoom = useRef<number | null>(null);
+	/** Under the pointer during a pinch: a page, where on it (fractions), and where in the view. */
+	const pinchAnchor = useRef<{ page: number; fx: number; fy: number; x: number; y: number } | null>(null);
 	const ready = doc !== null && baseSize !== null;
 	const body = useRef<HTMLDivElement>(null);
 	const [bodyWidth, setBodyWidth] = useState(0);
@@ -233,21 +245,26 @@ export function BookReader({ bookId }: { bookId: string }) {
 		else elements.current.delete(pageNumber);
 	}, []);
 
-	const locate = useCallback(() => {
-		const root = scroller.current;
-		if (!root || numPages === 0) return;
-		const probe = root.scrollTop + root.clientHeight * 0.3;
+	/** The page at a height in the scrolled content: the last one starting at or above it. */
+	const pageAt = useCallback((contentY: number) => {
 		let low = 1;
-		let high = numPages;
+		let high = Math.max(numPages, 1);
 		while (low < high) {
 			const middle = (low + high + 1) >> 1;
 			const element = elements.current.get(middle);
-			if (element && element.offsetTop <= probe) low = middle; else high = middle - 1;
+			if (element && element.offsetTop <= contentY) low = middle; else high = middle - 1;
 		}
+		return low;
+	}, [numPages]);
+
+	const locate = useCallback(() => {
+		const root = scroller.current;
+		if (!root || numPages === 0) return;
+		const low = pageAt(root.scrollTop + root.clientHeight * 0.3);
 		const element = elements.current.get(low);
 		if (element && element.offsetHeight > 0) anchor.current = { page: low, offset: (root.scrollTop - element.offsetTop) / element.offsetHeight };
 		setCurrentPage(low);
-	}, [numPages]);
+	}, [numPages, pageAt]);
 
 	/** The reading position the record holds; null until the book has opened. */
 	const savedPage = useRef<number | null>(null);
@@ -263,12 +280,58 @@ export function BookReader({ bookId }: { bookId: string }) {
 			// The position the record already holds: only a move away from it is worth saving.
 			savedPage.current = anchor.current.page;
 		}
-		const place = anchor.current;
-		const element = place ? elements.current.get(place.page) : undefined;
-		if (place && element) root.scrollTop = element.offsetTop + place.offset * element.offsetHeight - (place.offset === 0 ? 12 : 0);
+		const pinch = pinchAnchor.current;
+		pinchAnchor.current = null;
+		pinchZoom.current = null;
+		const pinched = pinch ? elements.current.get(pinch.page) : undefined;
+		if (pinch && pinched) {
+			// A pinch keeps the point under the pointer where it was, in both directions.
+			root.scrollTop = pinched.offsetTop + pinch.fy * pinched.offsetHeight - pinch.y;
+			root.scrollLeft = pinched.offsetLeft + pinch.fx * pinched.offsetWidth - pinch.x;
+		} else {
+			const place = anchor.current;
+			const element = place ? elements.current.get(place.page) : undefined;
+			if (place && element) root.scrollTop = element.offsetTop + place.offset * element.offsetHeight - (place.offset === 0 ? 12 : 0);
+		}
 		locate();
 		// The saved page is read once, on the first layout, so `detail` is deliberately not a dependency.
 	}, [pageScale, numPages, locate]);
+
+	// ── pinch to zoom ───────────────────────────────────────────────────────
+	// A touchpad pinch reaches the page as wheel events with ctrlKey set, as does Ctrl + a
+	// mouse wheel. Over the PDF they zoom the PDF, not the whole window, around the pointer.
+	useEffect(() => {
+		const root = scroller.current;
+		if (!root || !ready) return;
+		let frame = 0;
+		const onWheel = (event: WheelEvent) => {
+			if (!event.ctrlKey) return;
+			event.preventDefault();
+			const pixels = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? event.deltaY * 16 : event.deltaY;
+			const travel = Math.max(-PINCH_EVENT_CAP_PX, Math.min(PINCH_EVENT_CAP_PX, pixels));
+			const from = pinchZoom.current ?? zoomRef.current;
+			const to = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, from * Math.exp(-travel * PINCH_SPEED)));
+			if (Math.abs(to - from) < 1e-4) return;
+			pinchZoom.current = to;
+			const view = root.getBoundingClientRect();
+			const x = event.clientX - view.left;
+			const y = event.clientY - view.top;
+			const page = pageAt(root.scrollTop + y);
+			const element = elements.current.get(page);
+			if (element && element.offsetWidth > 0 && element.offsetHeight > 0) {
+				pinchAnchor.current = {
+					page, x, y,
+					fx: (root.scrollLeft + x - element.offsetLeft) / element.offsetWidth,
+					fy: (root.scrollTop + y - element.offsetTop) / element.offsetHeight,
+				};
+			}
+			// One layout per frame, however many events the touchpad sends.
+			cancelAnimationFrame(frame);
+			frame = requestAnimationFrame(() => setZoom(to));
+		};
+		root.addEventListener("wheel", onWheel, { passive: false });
+		return () => { root.removeEventListener("wheel", onWheel); cancelAnimationFrame(frame); };
+	}, [ready, pageAt]);
 
 	const scrollFrame = useRef(0);
 	const onScroll = useCallback(() => {
