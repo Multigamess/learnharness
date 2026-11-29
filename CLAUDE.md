@@ -141,7 +141,7 @@ Guide: `docs/i18n.md`. The owner asked on 2026-11-28 for a French/English switch
 
 ## Current state
 
-- Everything above is committed and pushed to `origin/main` (2026-11-29), except **progress**, which is not committed yet: ask before committing it.
+- Everything above is committed and pushed to `origin/main` (2026-11-29; progress in `346aa89e`).
 - **Logo (owner's choice, 2026-11-28):** option E of eight proposals, a small white knowledge graph (four nodes) on a blue squircle, iOS style. Source `build/icon-flat.svg` (plus `build/icon-small.svg` for 24 px and below), rendered to `build/icon.ico` and `build/icon.png` by `node scripts/make-icons.mjs`; browser tab icon `app/icon.svg`; one-colour sidebar mark `components/lh-mark.tsx`. The Mac icon (`build/icon.icon`, `build/icon.icns`) still holds upstream's logo: rebuilding it needs Apple's tools.
 - Typecheck and lint are clean; `tests/books.test.ts` passes 73 of 73 and `tests/i18n.test.ts` 11 of 11.
 - `desktop:dev` (`scripts/desktop-dev.mjs`) waits up to 3 minutes for the dev server before opening the window: the shell's own 30-second budget ran out once while `npm run dev` was still building the core plugins on a machine short of memory.
