@@ -65,13 +65,14 @@ User and developer guide: `docs/library.md`. Keep it current when behaviour chan
 | File storage | `src/store/books.ts` |
 | Service (library, PDF bytes, threads, highlights, bank) | `src/server/books.ts` |
 | Book text index, search, page rendering for lookups | `src/server/book-lookup.ts` |
+| Contents from the printed contents page (finding the pages, line parser, placing printed page numbers, checking the model's list; all pure) | `src/core/book-contents.ts`; service `buildContents` in `src/server/books.ts`; model call `listBookContents` in `src/agent/book-reader.ts`; route `app/api/books/[id]/contents` |
 | Model call, lookup tools, instructions | `src/agent/book-reader.ts` |
 | pdf.js asset allowlist | `src/server/pdfjs-assets.ts` |
 | Browsing the computer for a PDF (`GET /api/books/browse`, read-only, under the learner-file guard; a plain module, not part of the `books` singleton) | `src/server/book-browse.ts`, dialog in `components/library/file-browser.tsx`, opened from `pick-pdf.tsx` in browser mode |
-| Courses (folders and books read as one view, no storage of its own) | `src/server/courses.ts` |
+| Courses (folders and books read as one view; the only thing stored is each course's own page of links and notes) | `src/server/courses.ts`, store `src/store/courses.ts`, page section `components/library/course-info.tsx` |
 | Routes | `app/api/books/**`, `app/api/courses/**`, `app/library/**` (reader `[id]`, course page `course/[id]`), `app/pdfjs/[...file]` |
 | Reader UI | `components/library/` (`book-reader.tsx`, `pdf-page.tsx`, `thread-panel.tsx`, `use-book-threads.ts`, `pdf.ts`, `images.ts`, `library-screen.tsx`, `course-screen.tsx`, `pick-pdf.tsx`) |
-| Tests | `tests/books.test.ts` (49 tests, faux provider). It sets its own temp data folder before importing anything that loads the config: add server imports there as late `await import(...)`, never as static imports. |
+| Tests | `tests/books.test.ts` (67 tests, faux provider). It sets its own temp data folder before importing anything that loads the config: add server imports there as late `await import(...)`, never as static imports. |
 
 Touch points in upstream files (expect merge work when pulling upstream): `components/sidebar.tsx`, `docs/README.md`, `next.config.ts`, `src/core/index.ts`, `src/core/ports.ts`, `src/server/index.ts`, `src/server/stores.ts`, `tests/provider-tracing.test.ts`.
 
@@ -86,6 +87,7 @@ Touch points in upstream files (expect merge work when pulling upstream): `compo
 ### What is built
 
 - **Reader:** pdf.js in the browser, pages drawn on demand, the file loaded in ranges through a custom transport (`openBookPdf`), outline, zoom, saved reading position.
+- **Contents from the printed contents page** (asked by the owner on 2026-11-29: many PDFs print a contents page but carry no bookmarks): an algorithm finds the contents pages in the first 40 pages of the extracted text; the Cheap model lists the entries (title with repaired accents and ligatures, level, printed page), its list checked against the text; without a model, or when the list is refused, a line parser does it. Printed pages are placed on PDF pages from the page numbers in headers and footers (kept only when a nearby page agrees), else from where the titles appear past the contents pages. Read in the background when a PDF without bookmarks is added (`autoContents`), otherwise the first time Contents is opened; kept as `contents` on the book record; the circular arrow rereads it. Not for scans (no text): a vision pass would be the follow-up.
 - **Ask:** a thread pinned to a region. The model gets the region image, the page image, nearby text and the thread.
 - **Lookup:** the companion can search the book's text, read pages and view pages as images (up to 6 rounds), and cites pages as (p. N).
 - **Explain:** the learner writes their own explanation; the companion names the first gap and asks a repair question. It never certifies a proof.
@@ -95,6 +97,7 @@ Touch points in upstream files (expect merge work when pulling upstream): `compo
 - **Brain teasers:** one click on a selection, or the lightbulb in the top bar for the whole page. The companion poses one small intuition problem and then checks the learner's answer in the same thread.
 - **Notes:** a remark pinned to a region: Markdown with LaTeX, saved as typed (the reader owns the debounce), plus pasted, dropped or picked pictures re-encoded in the browser. Never sent to a model. An empty note is discarded on leaving it.
 - **Courses:** the Library lists the top-level session folders as courses; a course page shows its PDFs and its sessions. Creating, renaming and filing sessions go through the existing `POST /api/graph/sources`; books carry `courseId`.
+- **A course's own page** (asked by the owner on 2026-11-29: "the teacher's site links, some info if needed"): an "About this course" section at the top of the course page, with links (name optional, http/https/mailto only, `https://` added when missing) and free notes in Markdown with LaTeX. Edited in a form, saved on Save or Ctrl+Enter (`PATCH /api/courses/:id`), never sent to a model. My defaults, not yet confirmed: explicit Save rather than saving as typed; the section sits above the material.
 
 - **Dictation in the reader:** the panel's `Composer` (questions, follow-ups, explanations, recalls, teaser answers) carries upstream's `DictationBar`, through `useDictation` with an explicit destination. It needs a Deepgram key. I only saw the bar idle; on 2026-11-28 the owner then set up Deepgram and reported that dictation works ("j'ai utilisé deepgram c'est bon"), without saying in which window. Never click it in browser automation: it asks for the microphone permission.
 
@@ -104,15 +107,16 @@ Thread modes: absent (ask), `"explain"`, `"recall"` (with `entryId`), `"teaser"`
 
 Local files under `data/` (git-ignored, no backup, no sync; override with `LH_DATA_DIR`):
 
-- `data/books/<id>/book.json`: the whole record (book, `courseId`, threads, highlights, bank entries with their review history, notes), rewritten on each change.
+- `data/books/<id>/book.json`: the whole record (book, `courseId`, threads, highlights, bank entries with their review history, notes, `contents` read from the printed contents page), rewritten on each change.
 - `data/books/<id>/images/<sha256>.png|jpg`: region and page captures and note pictures, stored once per content.
 - `data/books/<id>/text.json`: extracted page text for search.
 - `data/books/<id>/book.pdf`: the app's own copy of the PDF, for books that keep one. The store reads such a book with this file's current location as its `path`, so the data folder can move.
+- `data/courses/<course id>.json`: a course's own page (links and notes). Deleting the course's folder leaves it behind, unread.
 - `data/books/.uploads/<id>.part`: a PDF arriving from the browser in pieces (`POST /api/books/upload`, 8 MiB pieces, because the proxy limits request bodies to about 26 MB).
 
 Known limit: one JSON blob per book, and no cross-book view (for example "everything due across all books") without reading every record.
 
-Books in the owner's library: `Abstract Algebra` (`book_mwzmv3zu_1ec79f43`, their real book) and `sample-book` (`book_mwzms1ft_67d83193`, a 14-page test fixture). The sample PDF lives in a temp folder and may disappear; the app then asks to relocate it. `tests/helpers/tiny-pdf.ts` can generate a new one.
+This checkout is a fresh clone (set up on 2026-11-28 with `npm ci`), so its `data/` holds a new profile: the books of the earlier profile (`Abstract Algebra`, `sample-book`) are not in it. Its library holds `Calcul différentiel et analyse complexe` (`book_mx12qjk6_99877167`, 247 pages, a copy in the app, a French LaTeX course with no bookmarks and no page labels; its contents were read by the model on 2026-11-29: 71 entries, all placed). The owner connected the models in this profile on 2026-11-29. `tests/helpers/tiny-pdf.ts` can generate test PDFs.
 
 ## Interface language (English / French)
 
@@ -129,13 +133,14 @@ Guide: `docs/i18n.md`. The owner asked on 2026-11-28 for a French/English switch
 
 ## Current state
 
-- Everything above is committed on `main`. Pushed to `origin/main` up to commit `74bebe7`; the two commits after it (Windows desktop shell, new logo) are not pushed yet.
+- Everything above is committed and pushed to `origin/main` (2026-11-29: a course's own page, contents from the printed contents page, and the desktop launcher waiting for the dev server).
 - **Logo (owner's choice, 2026-11-28):** option E of eight proposals, a small white knowledge graph (four nodes) on a blue squircle, iOS style. Source `build/icon-flat.svg` (plus `build/icon-small.svg` for 24 px and below), rendered to `build/icon.ico` and `build/icon.png` by `node scripts/make-icons.mjs`; browser tab icon `app/icon.svg`; one-colour sidebar mark `components/lh-mark.tsx`. The Mac icon (`build/icon.icon`, `build/icon.icns`) still holds upstream's logo: rebuilding it needs Apple's tools.
-- Typecheck and lint are clean; `tests/books.test.ts` passes 49 of 49 and `tests/i18n.test.ts` 11 of 11.
-- The owner's settings record is set to French (switched during the browser check on 2026-11-28).
-- Checked in the browser with real model calls on `sample-book`: Save, Recall, verdict, rating; a note with text and a picture; a teaser on a selection; creating a course and filing a book under it.
+- Typecheck and lint are clean; `tests/books.test.ts` passes 67 of 67 and `tests/i18n.test.ts` 11 of 11.
+- `desktop:dev` (`scripts/desktop-dev.mjs`) waits up to 3 minutes for the dev server before opening the window: the shell's own 30-second budget ran out once while `npm run dev` was still building the core plugins on a machine short of memory.
+- Not yet seen on screen by me: the course page's "About this course" section, and the contents list in the reader (the contents were checked through the API only).
+- The earlier profile's settings were set to French; this new profile's settings may not be.
+- Checked in the browser with real model calls on `sample-book` (earlier profile): Save, Recall, verdict, rating; a note with text and a picture; a teaser on a selection; creating a course and filing a book under it.
 - Not yet seen on screen: the companion's suggested rating shown as the primary button; the bookmark button lit while a recall thread is open; the whole-page teaser from the top bar; the selection toolbar's icon-only form on a narrow page; pasting or dropping a picture into a note; a course's session list with real sessions (the owner's profile had none; the logic is unit-tested).
-- `sample-book` holds test content: one bank entry ("Theorem 1.1", rated by the owner), one note with a test picture, one teaser thread.
 - In dev, the Next badge can sit over the top bar's rightmost button (the bank); it can be dragged away.
 
 ## What could come next

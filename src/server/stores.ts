@@ -13,6 +13,7 @@ import { jobStore } from "../store/jobs.ts";
 import { settingsStore } from "../store/settings.ts";
 import { themeStore } from "../store/themes.ts";
 import { bookStore } from "../store/books.ts";
+import { courseInfoStore } from "../store/courses.ts";
 import { resolveSettings, type EffectiveSettings } from "../core/settings-resolution.ts";
 import { syncCustomProvider } from "./custom-provider.ts";
 import { configureWorkerRequestAdmission } from "../agent/worker-request-admission.ts";
@@ -25,6 +26,7 @@ export const stores = {
 	settingsStore,
 	themeStore,
 	bookStore,
+	courseInfoStore,
 };
 
 export type Stores = typeof stores;

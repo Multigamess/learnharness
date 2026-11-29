@@ -73,6 +73,22 @@ export async function bookPageTexts(book: BookRecord, store: BookStore): Promise
 	return work;
 }
 
+/** Whether the PDF carries its own bookmarks; false when it cannot be opened. */
+export async function bookHasOutline(book: BookRecord): Promise<boolean> {
+	try {
+		if (fs.statSync(book.path).size > MAX_TEXT_INDEX_BYTES) return false;
+		const { doc, task } = await openPdfBytes(new Uint8Array(await fs.promises.readFile(book.path)));
+		try {
+			const outline = await doc.getOutline();
+			return Array.isArray(outline) && outline.length > 0;
+		} finally {
+			await task.destroy().catch(() => {});
+		}
+	} catch {
+		return false;
+	}
+}
+
 /** The companion's window onto the rest of the book. */
 export function createBookLookup(book: BookRecord, store: BookStore, engine: Pick<PiEngine, "model">, pageCount: number): BookLookup {
 	return {

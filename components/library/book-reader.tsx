@@ -11,9 +11,9 @@
  */
 import Link from "next/link";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { BookmarkIcon, LightbulbIcon, ListTreeIcon, MessageCircleQuestionIcon, MinusIcon, PlusIcon, XIcon } from "lucide-react";
+import { BookmarkIcon, LightbulbIcon, ListTreeIcon, MessageCircleQuestionIcon, MinusIcon, PlusIcon, RefreshCwIcon, XIcon } from "lucide-react";
 import {
-	BOOK_CONTEXT_MAX_CHARS, isEntryDue, type BookDetail, type BookEntry, type BookEntryRating, type BookEntryUpdate, type BookHighlight, type BookHighlightColor, type BookImageInput, type BookRegion,
+	BOOK_CONTEXT_MAX_CHARS, isEntryDue, type BookContents, type BookDetail, type BookEntry, type BookEntryRating, type BookEntryUpdate, type BookHighlight, type BookHighlightColor, type BookImageInput, type BookRegion,
 	type BookNote, type BookNoteUpdate, type BookThread, type BookThreadContext,
 } from "@/src/core";
 import { TopBar } from "@/components/top-bar";
@@ -85,6 +85,8 @@ export function BookReader({ bookId }: { bookId: string }) {
 	const [notes, setNotes] = useState<BookNote[]>([]);
 	const notesRef = useRef(notes);
 	notesRef.current = notes;
+	/** Contents read from the printed contents page, for a PDF without bookmarks. */
+	const [printedContents, setPrintedContents] = useState<BookContents | null>(null);
 	const loadRecord = useCallback(async () => {
 		try {
 			const res = await fetch(api, { cache: "no-store" });
@@ -94,6 +96,7 @@ export function BookReader({ bookId }: { bookId: string }) {
 			setHighlights(loaded.book.highlights ?? []);
 			setEntries(loaded.book.entries ?? []);
 			setNotes(loaded.book.notes ?? []);
+			setPrintedContents(loaded.book.contents ?? null);
 			setRecordError(null);
 		} catch {
 			setRecordError(t("The book could not be loaded. Check that the app is still running."));
@@ -662,6 +665,32 @@ export function BookReader({ bookId }: { bookId: string }) {
 		void readOutline(doc).then((entries) => { if (!cancelled) setOutline(entries); });
 		return () => { cancelled = true; };
 	}, [doc, outlineOpen]);
+	// Without bookmarks, the contents come from the book's printed contents page:
+	// usually read when the book was added, else read now (the model lists the entries).
+	const [readingContents, setReadingContents] = useState(false);
+	const [contentsProblem, setContentsProblem] = useState<string | null>(null);
+	const readPrintedContents = useCallback(async (rebuild: boolean) => {
+		setReadingContents(true);
+		setContentsProblem(null);
+		try {
+			const res = await fetch(`${api}/contents`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ rebuild }) });
+			if (!res.ok) { setContentsProblem(await failureOf(res)); return; }
+			setPrintedContents(((await res.json()) as { contents: BookContents }).contents);
+		} catch {
+			setContentsProblem(t("The contents page could not be read. Check that the app is still running."));
+		} finally {
+			setReadingContents(false);
+		}
+	}, [api]);
+	const askedContents = useRef(false);
+	useEffect(() => {
+		if (!outlineOpen || outline === null || outline.length > 0 || printedContents || askedContents.current) return;
+		askedContents.current = true;
+		void readPrintedContents(false);
+	}, [outlineOpen, outline, printedContents, readPrintedContents]);
+	const contentsFrom = printedContents?.fromPages.length
+		? printedContents.fromPages.length === 1 ? String(printedContents.fromPages[0]) : `${printedContents.fromPages[0]}–${printedContents.fromPages[printedContents.fromPages.length - 1]}`
+		: "";
 
 	// ── page field ──────────────────────────────────────────────────────────
 	const [pageField, setPageField] = useState<string | null>(null);
@@ -755,7 +784,42 @@ export function BookReader({ bookId }: { bookId: string }) {
 					<nav aria-label={t("Contents")} data-testid="reader-outline"
 						className={`flex flex-col overflow-y-auto border-r border-border bg-background py-2 ${wide ? "w-64 shrink-0" : "absolute inset-y-0 left-0 z-20 w-72 max-w-[85%] shadow-xl"}`}>
 						{outline === null && <div className="px-3 py-2"><BrailleSpinner label={t("Loading contents")} /></div>}
-						{outline?.length === 0 && <p className="px-3 py-2 font-prose text-sm text-muted-foreground">{t("This PDF has no table of contents.")}</p>}
+						{outline?.length === 0 && (printedContents ? (
+							<>
+								<div className="flex shrink-0 items-center gap-1 pb-1 pl-3 pr-2 font-ui text-xs text-muted-foreground">
+									<span className="min-w-0 flex-1">{t("From the book's contents page (p. {0})", [contentsFrom])}</span>
+									<Button type="button" size="icon-xs" variant="ghost" data-testid="reader-contents-reread" disabled={readingContents}
+										aria-label={t("Read the contents page again")} title={t("Read the contents page again")} onClick={() => void readPrintedContents(true)}>
+										<RefreshCwIcon aria-hidden="true" className={readingContents ? "animate-spin" : undefined} />
+									</Button>
+								</div>
+								{contentsProblem && <p role="alert" className="px-3 pb-1 font-ui text-xs text-destructive">{contentsProblem}</p>}
+								{printedContents.entries.map((entry, index) => (
+									<button key={index} type="button" data-testid="reader-contents-entry" disabled={entry.page === undefined}
+										title={entry.page === undefined ? t("{0} (its page was not found)", [entry.title]) : t("{0} (PDF page {1})", [entry.title, entry.page])}
+										style={{ paddingLeft: 12 + entry.depth * 12 }}
+										className={`flex shrink-0 cursor-pointer items-baseline gap-2 py-1 pr-3 text-left font-prose text-sm text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground disabled:cursor-default disabled:opacity-60 disabled:hover:bg-transparent ${entry.depth === 0 ? "font-medium text-foreground/80" : ""}`}
+										onClick={() => {
+											if (entry.page !== undefined) scrollToPage(entry.page);
+											if (!wide) setOutlineOpen(false);
+										}}>
+										<span className="min-w-0 flex-1 truncate">{entry.title}</span>
+										{entry.label && <span className="shrink-0 font-ui text-xs tabular-nums">{entry.label}</span>}
+									</button>
+								))}
+							</>
+						) : readingContents ? (
+							<div className="flex flex-col gap-1 px-3 py-2">
+								<BrailleSpinner label={t("Reading the book's contents page")} />
+								<p className="font-ui text-xs text-muted-foreground">{t("This PDF has no bookmarks: its printed contents page is being read. It takes a few seconds, once.")}</p>
+							</div>
+						) : (
+							<div className="flex flex-col items-start gap-2 px-3 py-2">
+								<p className="font-prose text-sm text-muted-foreground">{t("This PDF has no table of contents.")}</p>
+								{contentsProblem && <p className="font-ui text-xs text-muted-foreground">{contentsProblem}</p>}
+								<Button type="button" size="xs" variant="secondary" data-testid="reader-contents-read" onClick={() => void readPrintedContents(true)}>{t("Read the contents page")}</Button>
+							</div>
+						))}
 						{outline?.map((entry, index) => (
 							<button key={index} type="button" title={entry.title} style={{ paddingLeft: 12 + entry.depth * 12 }}
 								className="shrink-0 cursor-pointer truncate py-1 pr-3 text-left font-prose text-sm text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"

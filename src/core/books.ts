@@ -12,6 +12,7 @@
  * This module is the pure half: record shapes, ids, input validation and
  * byte-range parsing. Browser-safe: no node builtins.
  */
+import type { BookContents } from "./book-contents.ts";
 
 /** The book record format this build writes and understands. */
 export const CURRENT_BOOK_VERSION = 1;
@@ -249,6 +250,8 @@ export interface BookRecord {
 	notes?: BookNote[];
 	/** The course this book is material for: the id of a session folder. */
 	courseId?: string;
+	/** Contents read from the book's printed contents page, for a PDF without bookmarks. */
+	contents?: BookContents;
 }
 
 /** The library list's row. */
@@ -332,6 +335,135 @@ export interface CourseDetail {
 	sessions: CourseSession[];
 	/** Sessions in no course, which can be filed here. */
 	unfiled: CourseSession[];
+	/** The learner's own page about the course: links and notes. */
+	info: CourseInfo;
+}
+
+/** A link on a course's page: the teacher's site, the course's page, a forum. */
+export interface CourseLink {
+	/** What the learner calls it; empty shows the address instead. */
+	label: string;
+	/** An http, https or mailto address. */
+	url: string;
+}
+
+/** What the learner writes about a course, the one thing stored for it
+ *  (`<data>/courses/<id>.json`). Never sent to a model. */
+export interface CourseInfo {
+	links: CourseLink[];
+	/** Free notes: Markdown with $LaTeX$. */
+	notes: string;
+	/** When it was last saved; null when it never was. */
+	updatedAt: string | null;
+}
+
+/** PATCH /api/courses/:id. A field left out keeps its value. */
+export interface CourseInfoUpdate {
+	links?: CourseLink[];
+	notes?: string;
+}
+
+export const CURRENT_COURSE_INFO_VERSION = 1;
+export const COURSE_LINKS_MAX = 40;
+export const COURSE_LINK_LABEL_MAX_CHARS = 120;
+export const COURSE_LINK_URL_MAX_CHARS = 2048;
+export const COURSE_NOTES_MAX_CHARS = 20_000;
+
+export function emptyCourseInfo(): CourseInfo {
+	return { links: [], notes: "", updatedAt: null };
+}
+
+/**
+ * A typed address as a link, or null when it is not one. An address without
+ * a scheme is read as a web address ("prof.example.org/x" gains https://) or,
+ * when it looks like one, an email address. Only http, https and mailto
+ * pass: anything else could run in the page when clicked.
+ */
+export function normalizeCourseLinkUrl(raw: string): string | null {
+	const value = raw.trim();
+	if (!value || value.length > COURSE_LINK_URL_MAX_CHARS || /\s/.test(value)) return null;
+	const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(value) || /^mailto:/i.test(value)
+		? value
+		: /^[^@/]+@[^@/]+\.[^@/]+$/.test(value) ? `mailto:${value}` : `https://${value}`;
+	let url: URL;
+	try {
+		url = new URL(candidate);
+	} catch {
+		return null;
+	}
+	if (url.protocol === "mailto:") return /^[^@]+@[^@]+\.[^@]+$/.test(url.pathname) ? url.href : null;
+	if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+	// A bare word is a typo more often than an intranet host.
+	if (!url.hostname.includes(".") && url.hostname !== "localhost") return null;
+	return url.href;
+}
+
+/** How a link reads on the page: its label, else the address without its scheme. */
+export function courseLinkText(link: CourseLink): string {
+	if (link.label) return link.label;
+	if (link.url.startsWith("mailto:")) return link.url.slice("mailto:".length);
+	try {
+		const url = new URL(link.url);
+		const rest = `${url.pathname}${url.search}`;
+		return `${url.host}${rest === "/" ? "" : rest}`;
+	} catch {
+		return link.url;
+	}
+}
+
+export function parseCourseInfoUpdate(raw: unknown): CourseInfoUpdate {
+	if (!raw || typeof raw !== "object") throw new BookInputError("body must be an object");
+	const body = raw as Record<string, unknown>;
+	const out: CourseInfoUpdate = {};
+	if (body.links !== undefined) {
+		if (!Array.isArray(body.links)) throw new BookInputError("links must be a list");
+		if (body.links.length > COURSE_LINKS_MAX) throw new BookInputError(`A course holds at most ${COURSE_LINKS_MAX} links.`);
+		out.links = body.links.map((entry: unknown): CourseLink => {
+			if (!entry || typeof entry !== "object") throw new BookInputError("each link must be an object");
+			const { label, url } = entry as Record<string, unknown>;
+			if (typeof url !== "string") throw new BookInputError("each link needs an address");
+			const href = normalizeCourseLinkUrl(url);
+			if (!href) throw new BookInputError("A link's address is not a web address.");
+			if (label !== undefined && typeof label !== "string") throw new BookInputError("a link's label must be text");
+			const text = (label ?? "").replace(/\s+/g, " ").trim();
+			if (text.length > COURSE_LINK_LABEL_MAX_CHARS) throw new BookInputError(`A link's name exceeds ${COURSE_LINK_LABEL_MAX_CHARS} characters.`);
+			return { label: text, url: href };
+		});
+	}
+	if (body.notes !== undefined) {
+		if (typeof body.notes !== "string") throw new BookInputError("notes must be text");
+		if (body.notes.length > COURSE_NOTES_MAX_CHARS) throw new BookInputError(`The notes exceed ${COURSE_NOTES_MAX_CHARS} characters.`);
+		out.notes = body.notes;
+	}
+	if (Object.keys(out).length === 0) throw new BookInputError("nothing to update");
+	return out;
+}
+
+export function applyCourseInfoUpdate(current: CourseInfo, update: CourseInfoUpdate, now: string): CourseInfo {
+	return {
+		links: update.links ?? current.links,
+		notes: update.notes ?? current.notes,
+		updatedAt: now,
+	};
+}
+
+/** A stored file as course info: unreadable parts are dropped, never trusted. */
+export function readCourseInfoFile(parsed: unknown): CourseInfo {
+	if (!parsed || typeof parsed !== "object") return emptyCourseInfo();
+	const file = parsed as Record<string, unknown>;
+	const links = Array.isArray(file.links)
+		? file.links.flatMap((entry: unknown): CourseLink[] => {
+			if (!entry || typeof entry !== "object") return [];
+			const { label, url } = entry as Record<string, unknown>;
+			const href = typeof url === "string" ? normalizeCourseLinkUrl(url) : null;
+			return href ? [{ label: typeof label === "string" ? label.slice(0, COURSE_LINK_LABEL_MAX_CHARS) : "", url: href }] : [];
+		}).slice(0, COURSE_LINKS_MAX)
+		: [];
+	return {
+		links,
+		notes: typeof file.notes === "string" ? file.notes.slice(0, COURSE_NOTES_MAX_CHARS) : "",
+		updatedAt: typeof file.updatedAt === "string" ? file.updatedAt : null,
+	};
 }
 
 // ─── ids ─────────────────────────────────────────────────────────────────────

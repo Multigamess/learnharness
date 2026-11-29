@@ -33,7 +33,7 @@ import type {
 } from "./contracts.ts";
 import type { UserSettings } from "./settings.ts";
 import type { Theme, ThemeFile } from "./themes.ts";
-import type { BookRecord, BookTextCache } from "./books.ts";
+import type { BookRecord, BookTextCache, CourseInfo } from "./books.ts";
 
 // ─── Plugin sessions — plugin-owned data, separate from core chats ──────────
 
@@ -327,5 +327,19 @@ export interface BookStore {
 	readTextCache(id: string): BookTextCache | null;
 	/** Save the book's page text (rebuildable: a failed write loses nothing). */
 	writeTextCache(id: string, cache: BookTextCache): void;
+}
+
+// ─── CourseInfoStore — a course's own page (books wave) ─────────────────────
+
+/**
+ * One file per course, `<data>/courses/<courseId>.json`: the links and notes
+ * the learner keeps about it. A course is a session folder; this file is the
+ * only thing stored for it. Ids are validated by the adapter.
+ */
+export interface CourseInfoStore {
+	/** The course's links and notes; empty when none were saved, or the file is unreadable or newer than this build. */
+	readCourseInfo(id: string): CourseInfo;
+	/** Persist (atomic replace). */
+	writeCourseInfo(id: string, info: CourseInfo): void;
 }
 

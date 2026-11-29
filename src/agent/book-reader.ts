@@ -143,14 +143,15 @@ export function composeBookReaderInstructions(switches: Record<string, boolean> 
 export async function describeBookEntry(opts: { engine: PiEngine; image: { data: string; mimeType: string }; signal?: AbortSignal; locale?: Locale }): Promise<unknown> {
 	// The title is the learner's recall prompt, so it follows their interface; label and statement stay as printed.
 	const systemPrompt = opts.locale === "fr" ? `${DESCRIBE_ENTRY}\n- Write the title in French. Keep the label and the statement exactly as printed, in the book's language.` : DESCRIBE_ENTRY;
-	const streamFn = opts.engine.streamFn as StreamFunction<Api, SimpleStreamOptions>;
-	const messages: Message[] = [{
-		role: "user",
-		content: [{ type: "image", data: opts.image.data, mimeType: opts.image.mimeType }, { type: "text", text: "File this statement." }],
-		timestamp: Date.now(),
-	}];
+	return askForJson(opts.engine, systemPrompt, [{ type: "image", data: opts.image.data, mimeType: opts.image.mimeType }, { type: "text", text: "File this statement." }], opts.signal);
+}
+
+/** One call whose reply is a JSON object: the parsed object, unvalidated. Throws on failure. */
+async function askForJson(engine: PiEngine, systemPrompt: string, content: Extract<Message, { role: "user" }>["content"], signal?: AbortSignal): Promise<unknown> {
+	const streamFn = engine.streamFn as StreamFunction<Api, SimpleStreamOptions>;
+	const messages: Message[] = [{ role: "user", content, timestamp: Date.now() }];
 	let reply: AssistantMessage | undefined;
-	for await (const event of streamFn(opts.engine.model, normalizeContext({ systemPrompt, messages, tools: [] }), { signal: opts.signal })) {
+	for await (const event of streamFn(engine.model, normalizeContext({ systemPrompt, messages, tools: [] }), { signal })) {
 		if (event.type === "done") reply = event.message;
 		else if (event.type === "error") throw new Error(event.error.errorMessage ?? "The model call failed.");
 	}
@@ -158,8 +159,28 @@ export async function describeBookEntry(opts: { engine: PiEngine; image: { data:
 	const text = textOf(reply);
 	const start = text.indexOf("{");
 	const end = text.lastIndexOf("}");
-	if (start < 0 || end <= start) throw new Error("The model did not return a description.");
+	if (start < 0 || end <= start) throw new Error("The model did not return a JSON object.");
 	return JSON.parse(text.slice(start, end + 1)) as unknown;
+}
+
+const LIST_CONTENTS = `You read the table of contents of a book, extracted from its PDF as text. Each page of it is marked "--- PDF page N ---".
+
+Reply with one JSON object and nothing else:
+{"entries": [{"title": "...", "level": 0, "page": "..."}]}
+
+- One entry per line of the table of contents, in order. Leave out the contents' own heading and the running headers and footers of its pages.
+- title: the line's title as printed, numbering included ("I.2 Conditions de Cauchy réelles", "Chapter 3. Groups"), in the book's language. Extraction breaks accents and ligatures ("d´efinition", "di↵érentiel", "coecients"): write the words correctly ("définition", "différentiel", "coefficients"). Never translate or shorten.
+- level: 0 for the top level (parts, or chapters when there are no parts), 1 for the level below, and so on.
+- page: the page number printed at the end of the line, exactly as printed ("12", "xiv"); "" when the line has none.
+- If the text holds no table of contents, reply {"entries": []}.`;
+
+/**
+ * List the entries of a book's printed table of contents from its extracted
+ * text. One call; the result is model output, so the caller validates it.
+ * Throws on failure.
+ */
+export async function listBookContents(opts: { engine: PiEngine; text: string; signal?: AbortSignal }): Promise<unknown> {
+	return askForJson(opts.engine, LIST_CONTENTS, [{ type: "text", text: opts.text }], opts.signal);
 }
 
 /** One labelled picture inside a user turn. */

@@ -15,6 +15,7 @@ const TMP_DATA = fs.mkdtempSync(path.join(os.tmpdir(), "lh-books-"));
 process.env.LH_DATA_DIR = TMP_DATA;
 
 const { bookStore } = await import("../src/store/books.ts");
+const { courseInfoStore } = await import("../src/store/courses.ts");
 const { createBookService } = await import("../src/server/books.ts");
 const { composeBookReaderInstructions } = await import("../src/agent/book-reader.ts");
 const core = await import("../src/core/index.ts");
@@ -22,9 +23,9 @@ const { courseViews } = await import("../src/server/courses.ts");
 const { listPdfFolder, browsePlaces, BookBrowseError } = await import("../src/server/book-browse.ts");
 import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall, type AssistantMessage, type TranscriptContext } from "@earendil-works/pi-ai";
 import type { BookLookup } from "../src/agent/book-reader.ts";
-import type { BookRecord, BookThread } from "../src/core/index.ts";
+import type { BookContents, BookRecord, BookThread } from "../src/core/index.ts";
 import type { PiEngine } from "../src/agent/models.ts";
-import { tinyPdf } from "./helpers/tiny-pdf.ts";
+import { tinyPdf, type TinyPage } from "./helpers/tiny-pdf.ts";
 import type { BookSummary } from "../src/core/index.ts";
 import type { SourceDirectory } from "../src/core/source-organization.ts";
 
@@ -813,7 +814,9 @@ describe("book service: courses", () => {
 			id, title, path: `C:/${id}.pdf`, addedAt: at, threadCount: 0, highlightCount: 0, entryCount: dueCount + 1, dueCount, noteCount: 0, available: true, copied: false,
 			...(courseId ? { courseId } : {}),
 		});
-		const views = courseViews(directory, [book("b1", "Lecture 10", algebra, 2), book("b2", "Lecture 2", sheets, 1), book("b3", "Stray", gone, 5), book("b4", "Unfiled", undefined, 0)]);
+		const page = { links: [{ label: "Teacher", url: "https://math.example.edu/" }], notes: "Exam in January", updatedAt: at };
+		const views = courseViews(directory, [book("b1", "Lecture 10", algebra, 2), book("b2", "Lecture 2", sheets, 1), book("b3", "Stray", gone, 5), book("b4", "Unfiled", undefined, 0)],
+			(id) => id === algebra ? page : core.emptyCourseInfo());
 		assert.deepEqual(views.list(), [
 			{ id: algebra, name: "Algebra", bookCount: 2, sessionCount: 2, entryCount: 5, dueCount: 3 },
 			{ id: analysis, name: "Analysis", bookCount: 0, sessionCount: 1, entryCount: 0, dueCount: 0 },
@@ -823,9 +826,59 @@ describe("book service: courses", () => {
 		assert.deepEqual(detail.books.map((entry) => entry.title), ["Lecture 2", "Lecture 10"]);
 		assert.deepEqual(detail.sessions.map((session) => [session.id, session.kind]), [["s1", "practice"], ["s4", "teach"]]);
 		assert.deepEqual(detail.unfiled.map((session) => session.id), ["s3"]);
+		assert.deepEqual(detail.info, page);
+		assert.deepEqual(views.get(analysis)!.info, core.emptyCourseInfo());
 		// A subfolder is part of its course, not a course of its own.
 		assert.equal(views.get(sheets), null);
 		assert.equal(views.get(gone), null);
+		// Without a page reader, every course reads as having none.
+		assert.deepEqual(courseViews(directory, []).get(algebra)!.info, core.emptyCourseInfo());
+	});
+
+	it("reads a typed address as a link, and refuses what is not one", () => {
+		const normalize = core.normalizeCourseLinkUrl;
+		assert.equal(normalize("https://math.example.edu/~prof/"), "https://math.example.edu/~prof/");
+		assert.equal(normalize("  math.example.edu/topologie  "), "https://math.example.edu/topologie");
+		assert.equal(normalize("prof@example.edu"), "mailto:prof@example.edu");
+		assert.equal(normalize("http://localhost:3000/x"), "http://localhost:3000/x");
+		for (const bad of ["javascript:alert(1)", "data:text/html,x", "file:///C:/x.pdf", "ftp://example.org", "not a link", "topologie", ""]) {
+			assert.equal(normalize(bad), null, bad);
+		}
+		assert.equal(core.courseLinkText({ label: "", url: "https://math.example.edu/" }), "math.example.edu");
+		assert.equal(core.courseLinkText({ label: "", url: "https://math.example.edu/topo?y=2026" }), "math.example.edu/topo?y=2026");
+		assert.equal(core.courseLinkText({ label: "", url: "mailto:prof@example.edu" }), "prof@example.edu");
+		assert.equal(core.courseLinkText({ label: "Moodle", url: "https://m.example.edu/" }), "Moodle");
+	});
+
+	it("validates a course's page, and keeps what an update leaves out", () => {
+		const update = core.parseCourseInfoUpdate({ links: [{ label: "  Site   du prof ", url: "math.example.edu" }, { url: "https://moodle.example.edu/course/42" }], notes: "Exam: $\\pi_1$" });
+		assert.deepEqual(update.links, [{ label: "Site du prof", url: "https://math.example.edu/" }, { label: "", url: "https://moodle.example.edu/course/42" }]);
+		assert.equal(update.notes, "Exam: $\\pi_1$");
+		assert.deepEqual(core.parseCourseInfoUpdate({ notes: "" }), { notes: "" });
+		assert.throws(() => core.parseCourseInfoUpdate({}), BookInputError);
+		assert.throws(() => core.parseCourseInfoUpdate({ links: [{ url: "javascript:alert(1)" }] }), BookInputError);
+		assert.throws(() => core.parseCourseInfoUpdate({ links: "https://x.example.org" }), BookInputError);
+		assert.throws(() => core.parseCourseInfoUpdate({ links: Array.from({ length: core.COURSE_LINKS_MAX + 1 }, () => ({ url: "https://x.example.org" })) }), BookInputError);
+		assert.throws(() => core.parseCourseInfoUpdate({ notes: "x".repeat(core.COURSE_NOTES_MAX_CHARS + 1) }), BookInputError);
+		const saved = core.applyCourseInfoUpdate({ links: [{ label: "A", url: "https://a.example.org/" }], notes: "kept", updatedAt: null }, { links: [] }, "2026-11-29T10:00:00.000Z");
+		assert.deepEqual(saved, { links: [], notes: "kept", updatedAt: "2026-11-29T10:00:00.000Z" });
+	});
+
+	it("stores a course's page, and reads a damaged or newer file without trusting it", () => {
+		const id = "folder_3f2a9c1e-0000-4000-8000-0000000000aa";
+		assert.deepEqual(courseInfoStore.readCourseInfo(id), core.emptyCourseInfo());
+		const info = { links: [{ label: "Prof", url: "https://math.example.edu/" }], notes: "Topologie", updatedAt: "2026-11-29T10:00:00.000Z" };
+		courseInfoStore.writeCourseInfo(id, info);
+		assert.deepEqual(courseInfoStore.readCourseInfo(id), info);
+		const file = path.join(TMP_DATA, "courses", `${id}.json`);
+		// A link edited by hand into something unsafe is dropped; the rest is kept.
+		fs.writeFileSync(file, JSON.stringify({ version: 1, links: [{ label: "x", url: "javascript:alert(1)" }, { label: "ok", url: "https://ok.example.org/" }], notes: 3 }));
+		assert.deepEqual(courseInfoStore.readCourseInfo(id), { links: [{ label: "ok", url: "https://ok.example.org/" }], notes: "", updatedAt: null });
+		fs.writeFileSync(file, "{ not json");
+		assert.deepEqual(courseInfoStore.readCourseInfo(id), core.emptyCourseInfo());
+		fs.writeFileSync(file, JSON.stringify({ version: 99, links: [], notes: "from a newer build" }));
+		assert.deepEqual(courseInfoStore.readCourseInfo(id), core.emptyCourseInfo());
+		assert.throws(() => courseInfoStore.writeCourseInfo("../escape", info));
 	});
 
 	it("validates a course id", () => {
@@ -834,6 +887,142 @@ describe("book service: courses", () => {
 		assert.throws(() => core.parseBookUpdateInput({ courseId: "algebra" }), BookInputError);
 		assert.throws(() => core.parseBookAddInput({ path: "C:/a.pdf", courseId: "../x" }), BookInputError);
 		assert.equal(core.parseBookAddInput({ path: "C:/a.pdf", courseId: null }).courseId, undefined);
+	});
+});
+
+describe("book contents from the printed contents page", () => {
+	it("finds the contents pages, reads their lines and places each entry on its PDF page", () => {
+		// Shaped on a real LaTeX course: broken accents, a running header on the second
+		// contents page, and printed page numbers three behind the PDF's.
+		const pages = [
+			"Calcul différentiel\nD. RENARD",
+			"# Table des mati`eres\n### I Analyse complexe 1\nI Fonctions holomorphes . . . . . . . 5\nI.1 D´efinition des fonctions holomorphes . . . . 5\nI.2 Conditions de Cauchy r´eelles . . . . 6",
+			"ii TABLE DES MATI `ERES\nII Formule des r´esidus . . . . . . 9\nII.1 Homotopie . . . . . . 9\nBibliographie . . . . . 11",
+			"# Premi`ere partie\n# Analyse complexe\n1",
+			"",
+			"3\nNous allons pr´esenter la th´eorie",
+			"4",
+			"# Chapitre I\n# Fonctions holomorphes\nNotations.\n5",
+			"6 CHAPITRE I. FONCTIONS HOLOMORPHES\n## I.2 Conditions de Cauchy r´eelles",
+			"## I.2. CONDITIONS DE CAUCHY 7\ntext",
+			"8 CHAPITRE I. FONCTIONS HOLOMORPHES\ntext",
+			"# Chapitre II\n# Formule des r´esidus\n9",
+			"10 CHAPITRE II. FORMULE DES R´ESIDUS\ntext",
+			"## BIBLIOGRAPHIE 11\ntext",
+		];
+		assert.deepEqual(core.findContentsPages(pages), [2, 3]);
+		const listed = core.parseContentsText(pages, [2, 3]);
+		assert.deepEqual(listed.map((entry) => [entry.title, entry.depth, entry.label]), [
+			["I Analyse complexe", 0, "1"],
+			["I Fonctions holomorphes", 0, "5"],
+			["I.1 Définition des fonctions holomorphes", 1, "5"],
+			["I.2 Conditions de Cauchy réelles", 1, "6"],
+			["II Formule des résidus", 0, "9"],
+			["II.1 Homotopie", 1, "9"],
+			["Bibliographie", 0, "11"],
+		]);
+		assert.deepEqual(core.placeContentsEntries(listed, pages).map((entry) => entry.page), [4, 8, 8, 9, 12, 12, 14]);
+		// Without page numbers on the pages, the titles found on them set the shift.
+		const bare = pages.map((text, index) => index < 3 ? text : text.split("\n").filter((line) => !/^\d+$|^\d+ |\s\d+$/.test(line.replace(/^#+\s*/, ""))).join("\n"));
+		assert.deepEqual(core.placeContentsEntries(listed.slice(1, 4), bare, bare.length, 3).map((entry) => entry.page), [8, 8, 9]);
+		assert.deepEqual(core.findContentsPages(["Chapter 1\nSome text", "More text"]), []);
+	});
+
+	it("checks the model's list: shapes, levels, and page numbers that are really in the contents", () => {
+		const source = "Contents\n1 Groups . . . 5\n1.1 Subgroups . . . 7\nIndex . . . xii";
+		assert.deepEqual(core.sanitizeContentsReply({ entries: [
+			{ title: "  1   Groups ", level: 0, page: "5" },
+			{ title: "1.1 Subgroups", level: 9, page: 7 },
+			{ title: "Index", level: "x", page: "XII" },
+			{ title: "", level: 0, page: "1" },
+			"junk",
+		] }, source), [
+			{ title: "1 Groups", depth: 0, label: "5" },
+			{ title: "1.1 Subgroups", depth: 4, label: "7" },
+			{ title: "Index", depth: 0, label: "xii" },
+		]);
+		// An invented list, whose pages are not in the text, is refused.
+		assert.equal(core.sanitizeContentsReply({ entries: [{ title: "A", level: 0, page: "301" }, { title: "B", level: 0, page: "302" }] }, source), null);
+		assert.equal(core.sanitizeContentsReply({ items: [] }, source), null);
+		assert.equal(core.repairExtractedAccents("Th´eor`eme de Liouville, c¸a, ˆetre, na¨ıve, di↵´erentiel"), "Théorème de Liouville, ça, être, naïve, différentiel");
+	});
+
+	// A title page, a contents page with dot leaders, then four pages whose
+	// printed numbers (in the footer) run two behind the PDF's.
+	const courseBook = (): TinyPage[] => [
+		{ runs: [{ text: "A Course in Algebra", x: 72, y: 700, size: 20 }] },
+		{ runs: [
+			{ text: "Contents", x: 72, y: 720, size: 16 },
+			{ text: "1 Groups . . . . . . . . . . . . . . 1", x: 72, y: 690 },
+			{ text: "1.1 Subgroups . . . . . . . . . . . 2", x: 90, y: 670 },
+			{ text: "2 Rings . . . . . . . . . . . . . . 3", x: 72, y: 650 },
+			{ text: "2.1 Ideals . . . . . . . . . . . . 4", x: 90, y: 630 },
+		] },
+		...[["Chapter 1 Groups", "1"], ["1.1 Subgroups", "2"], ["Chapter 2 Rings", "3"], ["2.1 Ideals", "4"]].map(([title, number]): TinyPage => ({ runs: [
+			{ text: title ?? "", x: 72, y: 700, size: 14 },
+			{ text: "Some mathematics on this page.", x: 72, y: 650 },
+			{ text: number ?? "", x: 300, y: 50 },
+		] })),
+	];
+	const writeCourseBook = (name: string): string => {
+		const file = path.join(TMP_DATA, name);
+		fs.writeFileSync(file, tinyPdf(courseBook()));
+		return fs.realpathSync.native(file);
+	};
+	function contentsService(opts: { listContents?: () => Promise<unknown>; noModel?: boolean } = {}) {
+		const faux = createFauxCore({});
+		const engine: PiEngine = { model: faux.getModel(), streamFn: faux.streamSimple };
+		const seen: string[] = [];
+		const service = createBookService({
+			bookStore, engineFor: async () => engine, instructions: () => "", resolvePath: (input) => fs.realpathSync.native(input),
+			contentsEngineFor: async () => opts.noModel ? Response.json({ error: "No model" }, { status: 503 }) : engine,
+			listContents: async (_model, text) => { seen.push(text); return (opts.listContents ?? (async () => ({ entries: [] })))(); },
+			hasOutline: async () => false,
+		});
+		return { service, seen };
+	}
+
+	it("reads the contents with the model, places them, keeps them on the record, and reads again only when asked", async () => {
+		const { service, seen } = contentsService({ listContents: async () => ({ entries: [
+			{ title: "1 Groups", level: 0, page: "1" }, { title: "1.1 Subgroups", level: 1, page: "2" },
+			{ title: "2 Rings", level: 0, page: "3" }, { title: "2.1 Ideals", level: 1, page: "4" },
+		] }) });
+		const id = await addBook(service, writeCourseBook("contents-model.pdf"));
+		const res = await service.buildContents(id);
+		assert.equal(res.status, 200);
+		const { contents } = await res.json() as { contents: BookContents };
+		assert.equal(contents.by, "model");
+		assert.deepEqual(contents.fromPages, [2]);
+		assert.deepEqual(contents.entries.map((entry) => [entry.title, entry.depth, entry.label, entry.page]),
+			[["1 Groups", 0, "1", 3], ["1.1 Subgroups", 1, "2", 4], ["2 Rings", 0, "3", 5], ["2.1 Ideals", 1, "4", 6]]);
+		assert.equal(seen.length, 1);
+		assert.match(seen[0] ?? "", /--- PDF page 2 ---[\s\S]*Subgroups/);
+		assert.deepEqual(service.get(id)!.book.contents, contents);
+		await service.buildContents(id);
+		assert.equal(seen.length, 1, "kept, not read again");
+		await service.buildContents(id, { rebuild: true });
+		assert.equal(seen.length, 2);
+	});
+
+	it("reads the lines itself when there is no model, or when the model's list is invented", async () => {
+		const cases = [{ name: "a", opts: { noModel: true } }, { name: "b", opts: { listContents: async () => ({ entries: [{ title: "Made up", level: 0, page: "77" }] }) } }];
+		for (const { name, opts } of cases) {
+			const { service } = contentsService(opts);
+			const id = await addBook(service, writeCourseBook(`contents-text-${name}.pdf`));
+			const { contents } = await (await service.buildContents(id)).json() as { contents: BookContents };
+			assert.equal(contents.by, "text", name);
+			assert.deepEqual(contents.entries.map((entry) => [entry.title, entry.page]), [["1 Groups", 3], ["1.1 Subgroups", 4], ["2 Rings", 5], ["2.1 Ideals", 6]], name);
+		}
+	});
+
+	it("says why when there is no contents page", async () => {
+		const { service, seen } = contentsService();
+		const id = await addBook(service, writePdf("contents-none.pdf"));
+		const res = await service.buildContents(id);
+		assert.equal(res.status, 422);
+		assert.match(((await res.json()) as { error: string }).error, /No contents page/);
+		assert.equal(seen.length, 0, "no model call without a contents page");
+		assert.equal((await service.buildContents("book_nope_00000000")).status, 404);
 	});
 });
 

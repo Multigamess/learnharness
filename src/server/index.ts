@@ -52,8 +52,8 @@ export * from "./compaction.ts";
 export { sideChats, createSideChatService, type SideChatService, type SideChatDeps, type SideStreamEvent } from "./side-chat.ts";
 // The library (books wave): books by path, the PDF byte route, pinned threads.
 export { books, createBookService, type BookService, type BookServiceDeps, type BookStreamEvent } from "./books.ts";
-// Courses: session folders seen from the Library, with the books filed under them.
-export { getCourse, listCourses } from "./courses.ts";
+// Courses: session folders seen from the Library, with the books filed under them and their own page.
+export { getCourse, listCourses, updateCourseInfo } from "./courses.ts";
 // Browsing the computer for a PDF: read-only folder listings under the learner-file guard.
 export { browseForBooks } from "./book-browse.ts";
 export { pdfjsAsset } from "./pdfjs-assets.ts";

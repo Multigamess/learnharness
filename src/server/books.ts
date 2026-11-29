@@ -29,11 +29,15 @@ import {
 	type BookHighlightInput, type BookImageInput, type BookRecord,
 	type BookSummary, type BookThread, type BookThreadMessage, type BookUpdateInput,
 } from "../core/books.ts";
+import {
+	contentsText, findContentsPages, parseContentsText, placeContentsEntries, sanitizeContentsReply,
+	type BookContents, type ListedContentsEntry,
+} from "../core/book-contents.ts";
 import { resolveSlot } from "../core/settings-resolution.ts";
 import type { Locale } from "../core/i18n.ts";
 import { modelsNotConfigured, providerKeyMissing as providerKeyMissingEnvelope } from "../core/settings.ts";
-import { composeBookReaderInstructions, describeBookEntry, streamBookAnswer, type BookLookup, type BookModelImage, type BookModelTurn } from "../agent/book-reader.ts";
-import { bookPageTexts, createBookLookup } from "./book-lookup.ts";
+import { composeBookReaderInstructions, describeBookEntry, listBookContents, streamBookAnswer, type BookLookup, type BookModelImage, type BookModelTurn } from "../agent/book-reader.ts";
+import { bookHasOutline, bookPageTexts, createBookLookup } from "./book-lookup.ts";
 import { detectSupportedImageMimeType, processImage } from "../agent/image-processing/index.ts";
 import { piEngineForSpec, type PiEngine } from "../agent/models.ts";
 import { isSubscriptionProvider } from "../agent/subscription-connections.ts";
@@ -65,7 +69,17 @@ export interface BookServiceDeps {
 	resolvePath?: (input: string) => string;
 	/** The interface language, for what the model writes with no words of the learner's to follow. */
 	locale?: () => Locale;
+	/** The model that lists a printed table of contents (the Cheap slot); a Response when there is none. */
+	contentsEngineFor?: () => Promise<PiEngine | Response>;
+	/** List a table of contents from its text; the result is validated before use. */
+	listContents?: (engine: PiEngine, text: string) => Promise<unknown>;
+	/** Whether the PDF carries its own bookmarks. Defaults to opening it. */
+	hasOutline?: (book: BookRecord) => Promise<boolean>;
+	/** Read the contents of each new book without bookmarks as soon as it is added. */
+	autoContents?: boolean;
 }
+
+type ContentsOutcome = { ok: true; contents: BookContents } | { ok: false; status: number; error: string };
 
 interface BookRun {
 	controller: AbortController;
@@ -102,6 +116,8 @@ export interface BookService {
 	addNote(id: string, input: { page: number; region: BookRegion }): Response;
 	updateNote(id: string, noteId: string, input: BookNoteUpdate): Response;
 	deleteNote(id: string, noteId: string): Response;
+	/** Read the book's printed contents page into a clickable contents; kept on the record. `rebuild` reads it again. */
+	buildContents(id: string, options?: { rebuild?: boolean }): Promise<Response>;
 	/** Resolves when the thread's current answer, if any, has been saved. */
 	settled(id: string, threadId: string): Promise<void>;
 }
@@ -288,6 +304,7 @@ export function createBookService(deps: BookServiceDeps): BookService {
 			...(input.courseId !== undefined ? { courseId: input.courseId } : {}),
 		};
 		store.saveBook(book);
+		readContentsInBackground(id);
 		return Response.json({ book: summarize(book), existing: false }, { status: 201 });
 	}
 
@@ -319,8 +336,12 @@ export function createBookService(deps: BookServiceDeps): BookService {
 		const saved = store.updateBook(id, (current) => {
 			// null takes the book out of its course: the key goes, it is not stored as null.
 			const { courseId: filedUnder, ...rest } = current;
-			const book: BookRecord = input.courseId === undefined ? current : input.courseId === null ? rest : { ...rest, courseId: input.courseId };
+			const filed: BookRecord = input.courseId === undefined ? current : input.courseId === null ? rest : { ...rest, courseId: input.courseId };
 			void filedUnder;
+			// Another file: the contents read from the old one no longer apply.
+			const { contents: readFromOld, ...unread } = filed;
+			void readFromOld;
+			const book: BookRecord = different ? unread : filed;
 			return {
 			...book,
 			...(input.title !== undefined ? { title: input.title } : {}),
@@ -382,7 +403,74 @@ export function createBookService(deps: BookServiceDeps): BookService {
 			...(input.courseId !== undefined ? { courseId: input.courseId } : {}),
 		};
 		store.saveBook(book);
+		readContentsInBackground(id);
 		return Response.json({ book: summarize(book), existing: false }, { status: 201 });
+	}
+
+	// ── contents read from the printed contents page ───────────────────────
+	const buildingContents = new Map<string, Promise<ContentsOutcome>>();
+	const contentsEngineFor = deps.contentsEngineFor ?? (() => productionEngineFor("cheap"));
+	const listContents = deps.listContents ?? ((engine: PiEngine, text: string) => listBookContents({ engine, text, signal: AbortSignal.timeout(120_000) }));
+	const hasOutline = deps.hasOutline ?? bookHasOutline;
+
+	async function readContents(id: string, onlyWithoutOutline: boolean): Promise<ContentsOutcome> {
+		const book = store.getBook(id);
+		if (!book) return { ok: false, status: 404, error: "Unknown book" };
+		if (!locatePdf(book)) return { ok: false, status: 409, error: "The PDF is no longer at its saved location. Locate it first." };
+		if (onlyWithoutOutline && await hasOutline(book)) return { ok: false, status: 409, error: "This PDF has its own table of contents." };
+		const pages = await bookPageTexts(book, store);
+		if (!Array.isArray(pages)) return { ok: false, status: 422, error: "The book's text could not be read, so its contents page cannot be found." };
+		if (pages.every((text) => !text.trim())) return { ok: false, status: 422, error: "This PDF has no text to read (it looks like a scan), so its contents page cannot be read." };
+		const fromPages = findContentsPages(pages);
+		if (fromPages.length === 0) return { ok: false, status: 422, error: "No contents page was found in the first 40 pages." };
+		const text = contentsText(pages, fromPages);
+		let listed: ListedContentsEntry[] | null = null;
+		let by: BookContents["by"] = "text";
+		try {
+			const engine = await contentsEngineFor();
+			if (engine instanceof Response) console.info(`[book ${id}] no Cheap model is available (${engine.status}); reading the contents lines without one`);
+			else {
+				listed = sanitizeContentsReply(await listContents(engine, text), text);
+				if (listed?.length) by = "model";
+				else {
+					console.error(`[book ${id}] the model's list of the contents was refused; reading the lines instead`);
+					listed = null;
+				}
+			}
+		} catch (err) {
+			console.error(`[book ${id}] the model could not list the contents; reading the lines instead:`, err);
+		}
+		listed ??= parseContentsText(pages, fromPages);
+		if (listed.length === 0) return { ok: false, status: 422, error: "The contents page could not be read." };
+		const contents: BookContents = { entries: placeContentsEntries(listed, pages, pages.length, fromPages[fromPages.length - 1] ?? 0), fromPages, by, builtAt: new Date().toISOString() };
+		return store.updateBook(id, (current) => ({ ...current, contents })) ? { ok: true, contents } : { ok: false, status: 404, error: "Unknown book" };
+	}
+
+	/** One reading per book at a time: a second caller waits for the first. */
+	function contentsOnce(id: string, onlyWithoutOutline: boolean): Promise<ContentsOutcome> {
+		const running = buildingContents.get(id);
+		if (running) return running;
+		const work = readContents(id, onlyWithoutOutline)
+			.catch((err): ContentsOutcome => {
+				console.error(`[book ${id}] reading the contents failed:`, err);
+				return { ok: false, status: 500, error: "The contents page could not be read." };
+			})
+			.finally(() => buildingContents.delete(id));
+		buildingContents.set(id, work);
+		return work;
+	}
+
+	async function buildContents(id: string, options: { rebuild?: boolean } = {}): Promise<Response> {
+		const book = store.getBook(id);
+		if (!book) return error("Unknown book", 404);
+		if (book.contents && !options.rebuild && !buildingContents.has(id)) return Response.json({ contents: book.contents });
+		const outcome = await contentsOnce(id, false);
+		return outcome.ok ? Response.json({ contents: outcome.contents }) : error(outcome.error, outcome.status);
+	}
+
+	/** A new book's contents are read while the learner gets to it; only for a PDF without bookmarks. */
+	function readContentsInBackground(id: string): void {
+		if (deps.autoContents) void contentsOnce(id, true);
 	}
 
 	function remove(id: string): boolean {
@@ -788,22 +876,23 @@ export function createBookService(deps: BookServiceDeps): BookService {
 	}
 
 	return { list, get, add, update, upload, remove, file, image, ask, stop, deleteThread, addHighlight, updateHighlight, deleteHighlight,
-		addEntry, updateEntry, deleteEntry, reviewEntry, addNote, updateNote, deleteNote,
+		addEntry, updateEntry, deleteEntry, reviewEntry, addNote, updateNote, deleteNote, buildContents,
 		settled: (id, threadId) => runs.get(runKey(id, threadId))?.settled ?? Promise.resolve() };
 }
 
 /** The companion answers on the Strong slot: explanation quality is the
- *  point. A missing model or connection refuses honestly, like every other
- *  role; nothing falls back to another provider. */
-async function productionEngineFor(): Promise<PiEngine | Response> {
-	const slot = resolveSlot(stores.settingsStore.readSettings()?.models?.strong);
-	if (!slot) return Response.json(modelsNotConfigured(["strong"]), { status: 503 });
+ *  point. Listing a table of contents is clerical work for the Cheap slot.
+ *  A missing model or connection refuses honestly, like every other role;
+ *  nothing falls back to another provider. */
+async function productionEngineFor(slotName: "strong" | "cheap" = "strong"): Promise<PiEngine | Response> {
+	const slot = resolveSlot(stores.settingsStore.readSettings()?.models?.[slotName]);
+	if (!slot) return Response.json(modelsNotConfigured([slotName]), { status: 503 });
 	if (isSubscriptionProvider(slot.provider)) await refreshConnectionCatalog(slot.provider);
-	if (!providerKeyPresent(slot.provider)) return Response.json(providerKeyMissingEnvelope(slot.provider, ["strong"]), { status: 503 });
+	if (!providerKeyPresent(slot.provider)) return Response.json(providerKeyMissingEnvelope(slot.provider, [slotName]), { status: 503 });
 	try {
 		return piEngineForSpec({ provider: slot.provider, id: slot.id, thinkingLevel: slot.thinkingLevel }, false,
 			{ captured() {}, beforeDispatch() {}, noDispatch() {} },
-			() => stores.settingsStore.readSettings()?.models?.strong?.cacheRetention);
+			() => stores.settingsStore.readSettings()?.models?.[slotName]?.cacheRetention);
 	} catch {
 		return Response.json({ error: "The selected model is unavailable." }, { status: 503 });
 	}
@@ -812,7 +901,7 @@ async function productionEngineFor(): Promise<PiEngine | Response> {
 interface BookGlobal { __lhBookService?: BookService }
 /** One service per process: route modules compile separately, runs must not. */
 export const books: BookService = ((globalThis as typeof globalThis & BookGlobal).__lhBookService ??= createBookService({
-	bookStore: stores.bookStore, engineFor: productionEngineFor,
+	bookStore: stores.bookStore, engineFor: () => productionEngineFor("strong"), autoContents: true,
 	instructions: (lookup) => composeBookReaderInstructions(effectiveSettings().agent.prompts, lookup, effectiveSettings().general.language),
 	locale: () => effectiveSettings().general.language,
 }));

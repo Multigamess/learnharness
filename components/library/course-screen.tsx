@@ -5,17 +5,19 @@
  * top-level session folder, the same one the sidebar shows, so its sessions
  * are simply the sessions in that folder; its material is the PDFs (a
  * textbook, lecture slides, problem sheets) whose record names the folder.
+ * Its own page (links and notes) sits at the top: course-info.tsx.
  */
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { FileSymlinkIcon, GraduationCapIcon, MessagesSquareIcon, PencilIcon, XIcon } from "lucide-react";
-import type { BookSummary, CourseDetail, CourseSession, CourseSummary } from "@/src/core";
+import { emptyCourseInfo, type BookSummary, type CourseDetail, type CourseSession, type CourseSummary } from "@/src/core";
 import { TopBar } from "@/components/top-bar";
 import { timeAgo } from "@/components/sidebar";
 import { BrailleSpinner } from "@/components/braille-spinner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { BookRow, failureOf, fileName } from "./library-screen";
+import { CourseInfoSection } from "./course-info";
 import { pdfPathsOf, PdfPathPicker, useDesktopPaths } from "./pick-pdf";
 import { pdfFilesOf, uploadPdf } from "./upload";
 import { t } from "@/components/i18n";
@@ -196,6 +198,8 @@ export function CourseScreen({ courseId }: { courseId: string }) {
 				{!detail && !missing && !notice && <div className="p-6"><BrailleSpinner label={t("Opening the course")} /></div>}
 				{detail && (
 					<>
+						<CourseInfoSection courseId={courseId} info={detail.info ?? emptyCourseInfo()}
+							onSaved={(info) => setDetail((current) => current && { ...current, info })} />
 						{due > 0 && (
 							<p data-testid="course-due" className="border-b border-border px-5 py-2.5 font-ui text-xs">
 								{due === 1

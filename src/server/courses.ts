@@ -2,13 +2,16 @@
  * COURSES (books wave): a course is a top-level session folder seen from the
  * Library. The folder is the one the sidebar already shows, so a session
  * filed there belongs to the course with no second bookkeeping; books carry
- * the folder's id as their `courseId`. Nothing is stored here: both views
- * are read fresh from the source organization and the book records.
+ * the folder's id as their `courseId`. Both views are read fresh from the
+ * source organization and the book records. The one thing stored for a
+ * course is its own page, the links and notes the learner keeps about it
+ * (CourseInfoStore).
  */
-import type { BookSummary, CourseDetail, CourseSession, CourseSummary } from "../core/books.ts";
+import { applyCourseInfoUpdate, emptyCourseInfo, type BookSummary, type CourseDetail, type CourseInfo, type CourseInfoUpdate, type CourseSession, type CourseSummary } from "../core/books.ts";
 import { placementOf, type SourceDirectory } from "../core/source-organization.ts";
 import { books } from "./books.ts";
 import { sourceDirectory } from "./source-organization.ts";
+import { stores } from "./stores.ts";
 
 /** folder id → the top-level folder it sits under (itself, when top-level). */
 function courseOfFolder(directory: SourceDirectory): (folderId: string | null | undefined) => string | null {
@@ -51,7 +54,11 @@ function booksByCourse(directory: SourceDirectory, all: BookSummary[]): Map<stri
 }
 
 /** Both views of the courses, from one reading of the folders and the books. Pure: the tests build their own inputs. */
-export function courseViews(directory: SourceDirectory, all: BookSummary[]): { list(): CourseSummary[]; get(id: string): CourseDetail | null } {
+export function courseViews(
+	directory: SourceDirectory,
+	all: BookSummary[],
+	infoOf: (id: string) => CourseInfo = () => emptyCourseInfo(),
+): { list(): CourseSummary[]; get(id: string): CourseDetail | null } {
 	const sessions = sessionsByCourse(directory);
 	const filed = booksByCourse(directory, all);
 	const top = directory.organization.folders.filter((folder) => folder.parentId === null);
@@ -73,6 +80,7 @@ export function courseViews(directory: SourceDirectory, all: BookSummary[]): { l
 				books: [...(filed.get(folder.id) ?? [])].sort((a, b) => a.title.localeCompare(b.title, undefined, { numeric: true })),
 				sessions: sessions.get(folder.id) ?? [],
 				unfiled: sessions.get(null) ?? [],
+				info: infoOf(folder.id),
 			};
 		},
 	};
@@ -83,5 +91,14 @@ export function listCourses(): CourseSummary[] {
 }
 
 export function getCourse(id: string): CourseDetail | null {
-	return courseViews(sourceDirectory.read(), books.list()).get(id);
+	return courseViews(sourceDirectory.read(), books.list(), (course) => stores.courseInfoStore.readCourseInfo(course)).get(id);
+}
+
+/** Save the learner's links and notes for a course. Null when there is no such course. */
+export function updateCourseInfo(id: string, update: CourseInfoUpdate): CourseInfo | null {
+	const { folders } = sourceDirectory.read().organization;
+	if (!folders.some((folder) => folder.id === id && folder.parentId === null)) return null;
+	const next = applyCourseInfoUpdate(stores.courseInfoStore.readCourseInfo(id), update, new Date().toISOString());
+	stores.courseInfoStore.writeCourseInfo(id, next);
+	return next;
 }

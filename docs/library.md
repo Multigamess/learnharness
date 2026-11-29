@@ -32,7 +32,17 @@ The path passes the same guard as other learner files: known credential and priv
 
 ## Read
 
-The reader opens at the page you last read. The top bar has the page field (type a number, press Enter), zoom, the PDF's table of contents when it has one, and the questions panel.
+The reader opens at the page you last read. The top bar has the page field (type a number, press Enter), zoom, the table of contents, and the questions panel.
+
+### Contents read from the printed contents page
+
+Many PDFs print a table of contents but carry no bookmarks. For those, the app reads the printed one, so the Contents list still works:
+
+1. **Finding it.** Among the first 40 pages, it looks for a page headed "Contents", "Table des matières", "Sommaire" or the like (or a run of pages made of dotted contents lines), and the pages that follow it while they still read like contents.
+2. **Listing the entries.** The Cheap model reads those pages' text and lists each line: its title, its level and its printed page number. It also repairs what the extraction breaks (accents, ligatures). One short text call per book. Without a Cheap model, or when its list does not match the text, a line parser lists them instead; titles may then keep some extraction damage.
+3. **Placing them.** Printed page numbers are not PDF page numbers (the front matter shifts them). The app reads the page numbers printed in each page's header or footer, keeping only those a nearby page agrees with. Where none can be read, it uses where the titles appear in the book. An entry whose page cannot be placed is shown greyed out.
+
+It happens on its own when a PDF without bookmarks is added, and otherwise the first time Contents is opened (a few seconds). The result is kept with the book; **Read the contents page again** (the circular arrow) redoes it, for example after setting up a Cheap model. The list shows each entry's printed page number; clicking goes to the right PDF page. A scanned PDF has no text to read, so this does not work for it yet.
 
 Pages are drawn on demand, and the file is loaded in ranges, so long books and large scans open without loading the whole file.
 
@@ -118,6 +128,7 @@ A course is the top-level folder of the same name in the sidebar, not a second s
 
 On a course page:
 
+- **About this course**: the course's own page, at the top. Keep links there (the teacher's site, the course's page on the university site, a forum) and free notes (the exam dates, what to read first), in Markdown with $LaTeX$. **Add links and notes** opens the form, and the pencil or a double-click on the notes edits them again. A link needs an address; its name is optional, and the address shows when there is none. An address typed without `https://` gets it, and an email address becomes a mail link. Only web and mail links are accepted. Links open in the system browser on the desktop and in a new tab in a browser. Saved on **Save** (or Ctrl+Enter); never sent to a model.
 - **Material**: add PDFs by path, by picker or by drop, several at once, or pick a book already in the library. Each book row has a selector to move it to another course or out of any. Slides sort by the number in their title.
 - **Sessions**: add an existing session that is in no course, or take one out; both only move it between folders. A new session starts outside any course: add it afterwards here, or drag it onto the folder in the sidebar.
 - A line at the top counts the statements due for recall across the course's books.
@@ -130,11 +141,12 @@ Under the learning-data folder:
 
 | Data | Files |
 | --- | --- |
-| The book record: path, reading position, course, threads (questions, explanations, recalls, teasers), highlights, bank entries and their recall history, notes | `books/<id>/book.json` |
+| The book record: path, reading position, course, threads (questions, explanations, recalls, teasers), highlights, bank entries and their recall history, notes, contents read from the printed contents page | `books/<id>/book.json` |
 | The app's own copy of the PDF, when the book keeps one | `books/<id>/book.pdf` |
 | A PDF arriving from the browser, until its last piece | `books/.uploads/` |
 | The region and page images of each thread and bank entry, and the pictures in notes | `books/<id>/images/` |
 | Courses: the session folders and which session sits in which | the app's existing source organization file |
+| A course's own page: its links and notes. Deleting the course's folder leaves this file behind, unread. | `courses/<course id>.json` |
 
 Library threads are separate from teaching sessions and from the knowledge graph: nothing is extracted from them.
 
@@ -143,13 +155,14 @@ Library threads are separate from teaching sessions and from the knowledge graph
 | Area | Starting points |
 | --- | --- |
 | Record shapes, input validation, byte ranges | [`src/core/books.ts`](../src/core/books.ts) |
-| Storage | [`src/store/books.ts`](../src/store/books.ts) |
+| Storage | [`src/store/books.ts`](../src/store/books.ts), [`src/store/courses.ts`](../src/store/courses.ts) |
 | Service: library, PDF bytes, threads, highlights, bank entries | [`src/server/books.ts`](../src/server/books.ts) |
 | Recall scheduling (`nextEntrySchedule`) | [`src/core/books.ts`](../src/core/books.ts) |
 | The model call, its lookup tools and its instructions | [`src/agent/book-reader.ts`](../src/agent/book-reader.ts) |
 | Book text index, search and page rendering for lookups | [`src/server/book-lookup.ts`](../src/server/book-lookup.ts) |
+| Contents from the printed contents page: finding the pages, the line parser, placing printed page numbers, checking the model's list (pure); the service's `buildContents` | [`src/core/book-contents.ts`](../src/core/book-contents.ts), [`src/server/books.ts`](../src/server/books.ts), `listBookContents` in [`src/agent/book-reader.ts`](../src/agent/book-reader.ts), `POST /api/books/:id/contents` |
 | Browsing the computer for a PDF (folder listings under the guard) | [`src/server/book-browse.ts`](../src/server/book-browse.ts), [`components/library/file-browser.tsx`](../components/library/file-browser.tsx) |
-| Courses: folders and books read as one view | [`src/server/courses.ts`](../src/server/courses.ts) |
+| Courses: folders and books read as one view, and each course's own page | [`src/server/courses.ts`](../src/server/courses.ts), [`src/store/courses.ts`](../src/store/courses.ts), [`components/library/course-info.tsx`](../components/library/course-info.tsx) |
 | Reader UI, the Library and course pages | [`components/library/`](../components/library/) |
 | Routes | `app/api/books/`, `app/api/courses/`, `app/library/`, `app/pdfjs/` |
 
