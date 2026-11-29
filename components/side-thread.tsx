@@ -14,6 +14,7 @@ import type { SelectionAction } from "./selection-toolbar";
 import type { SideThreadAnchor, SideThreadOpenArgs, SideThreadState } from "./use-side-thread";
 import { useOptionalInteractionLayers } from "./interaction-layers";
 import { isInteractionScopeEligible } from "./plugin-input-focus";
+import { useFollowBottom } from "./use-follow-bottom";
 
 /** Ask always opens the selected teaching segment's ONE conversation. Cite
  * is an independent action that inserts a chip into the main/thinking field. */
@@ -89,10 +90,9 @@ export function SideThreadBody({ state, chatId, draft, readDraft, dictation, onD
 	const inputRef = useRef<HTMLTextAreaElement>(null);
 	const scrollRef = useRef<HTMLDivElement>(null);
 	useEffect(() => { if (isInteractionScopeEligible(inputRef.current, controller)) inputRef.current?.focus({ preventScroll: true }); }, [state.mode, controller]);
-	useEffect(() => {
-		const scroll = scrollRef.current;
-		if (scroll && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 160) scroll.scrollTop = scroll.scrollHeight;
-	}, [state.messages, state.streamText]);
+	// Follow the answer while the learner is at the bottom; leave them alone once they scroll up.
+	const follow = useFollowBottom(scrollRef, [state.messages, state.streamText],
+		state.messages.filter((message) => message.role === "user").length);
 	const submit = async () => {
 		if (state.answering || !isInteractionScopeEligible(inputRef.current, controller)) return;
 		if (dictation?.active) await dictation.finish();
@@ -126,7 +126,7 @@ export function SideThreadBody({ state, chatId, draft, readDraft, dictation, onD
 				</Button>
 				<Button type="button" size="icon-xs" variant="ghost" aria-label="Close side conversation" title="Close" onClick={onClose}><X aria-hidden="true" /></Button>
 			</div>
-			<div ref={scrollRef} data-side-scroll="" className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto font-prose">
+			<div ref={scrollRef} data-side-scroll="" onScroll={follow.onScroll} onWheel={follow.onWheel} className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto font-prose">
 				{state.messages.map((message) => (
 					<div key={message.id} data-testid={message.role === "user" ? "side-learner-message" : "side-helper-message"} className={message.role === "user" ? "ml-auto flex w-fit max-w-[70%] flex-col gap-1.5 rounded-xl bg-muted px-3 py-2 text-sm [overflow-wrap:anywhere]" : "flex flex-col gap-1.5 text-sm"}>
 						{message.quotes?.map((quote, index) => <Passage key={index} text={quote} citation={collectCitations(message.quoteCitations?.[index] ?? "")[0]?.citation} />)}

@@ -20,6 +20,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useSettingsDialog } from "@/components/settings/settings-dialog";
 import { DictationBar, joinDictation, useDictation } from "@/components/dictation";
 import { claimPluginInputFocus } from "@/components/plugin-input-focus";
+import { useFollowBottom } from "@/components/use-follow-bottom";
 import { imageInputFromFile } from "./images";
 import type { BookThreads } from "./use-book-threads";
 import { currentLocale, t, tn } from "@/components/i18n";
@@ -215,10 +216,9 @@ function ThreadView({ bookId, thread, entry, threads, onBack, onClose, onJump, o
 	const [confirming, setConfirming] = useState(false);
 	const scroller = useRef<HTMLDivElement>(null);
 	// Follow the answer while the learner is at the bottom; leave them alone once they scroll up.
-	useLayoutEffect(() => {
-		const element = scroller.current;
-		if (element && element.scrollHeight - element.scrollTop - element.clientHeight < 200) element.scrollTop = element.scrollHeight;
-	}, [thread.messages, streamText]);
+	// Their own new message (or another thread) follows again.
+	const follow = useFollowBottom(scroller, [thread.messages, streamText, activity],
+		`${thread.id}:${thread.messages.filter((message) => message.role === "user").length}`);
 	const last = thread.messages.at(-1);
 	const retryable = !answering && (last?.role === "user" || (last?.role === "assistant" && last.error !== undefined));
 	const recall = thread.mode === "recall";
@@ -245,7 +245,7 @@ function ThreadView({ bookId, thread, entry, threads, onBack, onClose, onJump, o
 					<Button type="button" size="icon-xs" variant="ghost" aria-label={t("Delete this question")} title={t("Delete")} onClick={() => setConfirming(true)}><Trash2Icon aria-hidden="true" /></Button>
 				)}
 			</PanelHeader>
-			<div ref={scroller} data-testid="reader-thread" className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3 font-prose">
+			<div ref={scroller} data-testid="reader-thread" onScroll={follow.onScroll} onWheel={follow.onWheel} className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3 font-prose">
 				{recall && <span className="-mb-1.5 font-ui text-xs text-muted-foreground">{t("The book's statement")}</span>}
 				<button type="button" title={t("Show on the page")} onClick={() => onJump(thread.page, thread.region)}
 					className="shrink-0 cursor-pointer self-start overflow-hidden rounded-md border border-border bg-white">
