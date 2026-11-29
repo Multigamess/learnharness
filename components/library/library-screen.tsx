@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { pdfPathsOf, PdfPathPicker, useDesktopPaths } from "./pick-pdf";
 import { pdfFilesOf, uploadPdf } from "./upload";
+import { ProgressBar } from "./progress-bar";
 import { t, tn } from "@/components/i18n";
 
 export async function failureOf(res: Response): Promise<string> {
@@ -76,6 +77,8 @@ export function BookRow({ book, courses = NO_COURSES, onChanged, onNotice }: { b
 		book.noteCount ? tn(book.noteCount, "note", "notes") : null,
 		book.openedAt ? t("opened {0}", [timeAgo(book.openedAt)]) : t("not opened yet"),
 	].filter(Boolean).join(" · ");
+	// Absent from a server older than progress.
+	const progress = book.progress as BookSummary["progress"] | undefined;
 	return (
 		<li data-testid="library-book" className="flex flex-col gap-2 border-b border-border px-5 py-3">
 			<div className="flex items-start gap-3">
@@ -95,6 +98,23 @@ export function BookRow({ book, courses = NO_COURSES, onChanged, onNotice }: { b
 						<span className="truncate font-prose text-base font-medium text-muted-foreground">{book.title}</span>
 					)}
 					<span className="font-ui text-xs text-muted-foreground">{marks}</span>
+					{progress && (progress.sectionsTotal > 0 || progress.exercisesTotal > 0) && (
+						<div data-testid="library-book-progress" className="flex flex-wrap items-center gap-x-4 gap-y-1 py-0.5 font-ui text-xs text-muted-foreground">
+							{progress.read !== undefined && progress.sectionsTotal > 0 && (
+								<span className="flex items-center gap-1.5">
+									<ProgressBar value={progress.read} label={t("Read")} className="w-20" />
+									{t("Read: {0}%", [Math.round(progress.read * 100)])}
+								</span>
+							)}
+							{progress.exercisesTotal > 0 && (
+								<span className="flex items-center gap-1.5">
+									<ProgressBar value={progress.exercisesDone / progress.exercisesTotal} label={t("Exercises done")} className="w-20" />
+									{t("Exercises: {0}/{1}", [progress.exercisesDone, progress.exercisesTotal])}
+									{progress.exercisesToReview > 0 && <span className="text-warning">{t("{0} to go over again", [progress.exercisesToReview])}</span>}
+								</span>
+							)}
+						</div>
+					)}
 					{book.copied
 						? <span className="truncate font-ui text-xs text-muted-foreground/70" title={book.sourcePath ?? book.path}>{t("copy kept in the app")}{book.sourcePath ? ` · ${fileName(book.sourcePath)}` : ""}</span>
 						: <span className="truncate font-ui text-xs text-muted-foreground/70" title={book.path}>{book.available ? fileName(book.path) : book.path}</span>}

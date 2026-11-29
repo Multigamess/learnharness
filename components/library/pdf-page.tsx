@@ -10,9 +10,9 @@
  * when it leaves, so a thousand-page book costs a thousand empty boxes.
  */
 import { memo, useCallback, useEffect, useRef, useState } from "react";
-import { BookmarkPlusIcon, LightbulbIcon, MessageCircleQuestionIcon, PenLineIcon, StickyNoteIcon, Trash2Icon } from "lucide-react";
-import { BOOK_HIGHLIGHT_COLORS, type BookEntry, type BookHighlight, type BookHighlightColor, type BookNote, type BookRegion, type BookThread } from "@/src/core";
-import { displayScale, pageSize, type PageSize, type PDFDocumentProxy } from "./pdf";
+import { BookmarkPlusIcon, CheckIcon, LightbulbIcon, MessageCircleQuestionIcon, PenLineIcon, RotateCcwIcon, StickyNoteIcon, Trash2Icon } from "lucide-react";
+import { BOOK_HIGHLIGHT_COLORS, type BookEntry, type BookExercise, type BookHighlight, type BookHighlightColor, type BookNote, type BookRegion, type BookThread } from "@/src/core";
+import { displayScale, exerciseSpots, pageSize, type PageSize, type PDFDocumentProxy } from "./pdf";
 import { t } from "@/components/i18n";
 
 /** A drag shorter than this, in CSS pixels, is a click, not a selection. */
@@ -80,6 +80,13 @@ function contains(region: BookRegion, point: { x: number; y: number }): boolean 
 	return point.x >= region.x && point.x <= region.x + region.width && point.y >= region.y && point.y <= region.y + region.height;
 }
 
+/** What the box beside an exercise says it is, and what a click makes it. */
+function exerciseHint(exercise: BookExercise): string {
+	if (exercise.status === "done") return t("{0} · done. Click: to go over again.", [exercise.label]);
+	if (exercise.status === "review") return t("{0} · to go over again. Click: to do.", [exercise.label]);
+	return t("{0} · to do. Click: done.", [exercise.label]);
+}
+
 export interface PdfPageProps {
 	doc: PDFDocumentProxy;
 	pageNumber: number;
@@ -97,6 +104,10 @@ export interface PdfPageProps {
 	masked: BookRegion | null;
 	/** The learner's remarks pinned to this page. */
 	notes: readonly BookNote[];
+	/** The exercises headed on this page: a box beside each, in the left margin. */
+	exercises: readonly BookExercise[];
+	/** To do → done → to go over again → to do. */
+	onMarkExercise: (exerciseId: string) => void;
 	activeNoteId: string | null;
 	activeThreadId: string | null;
 	/** The region outlined on this page: the live selection, or a draft question's region. */
@@ -125,7 +136,7 @@ export interface PdfPageProps {
 	register: (pageNumber: number, element: HTMLDivElement | null) => void;
 }
 
-export const PdfPage = memo(function PdfPage({ doc, pageNumber, width, size, visible, threads, highlights, entries, masked, notes, activeNoteId, activeThreadId, selection, toolbar: showToolbar, onSize, onSelect, onClearSelection, onAsk, onExplain, onSave, onTeaser, onNote, onOpenNote, onHighlight, onRemoveHighlight, onOpenThread, register }: PdfPageProps) {
+export const PdfPage = memo(function PdfPage({ doc, pageNumber, width, size, visible, threads, highlights, entries, masked, notes, exercises, onMarkExercise, activeNoteId, activeThreadId, selection, toolbar: showToolbar, onSize, onSelect, onClearSelection, onAsk, onExplain, onSave, onTeaser, onNote, onOpenNote, onHighlight, onRemoveHighlight, onOpenThread, register }: PdfPageProps) {
 	const wrapper = useRef<HTMLDivElement | null>(null);
 	const holder = useRef<HTMLDivElement>(null);
 	const [drag, setDrag] = useState<Drag | null>(null);
@@ -178,6 +189,19 @@ export const PdfPage = memo(function PdfPage({ doc, pageNumber, width, size, vis
 		if (!visible) holder.current?.replaceChildren();
 	}, [visible]);
 
+	// Where each exercise is headed on the page, read from its text once it is shown. Only a new
+	// exercise or label is worth reading again, not a change of status.
+	const [spots, setSpots] = useState<ReadonlyMap<string, number> | null>(null);
+	const exercisesRef = useRef(exercises);
+	exercisesRef.current = exercises;
+	const exerciseLabels = exercises.map((exercise) => `${exercise.id}:${exercise.label}`).join("\n");
+	useEffect(() => {
+		if (!visible || !exerciseLabels) return;
+		let cancelled = false;
+		void exerciseSpots(doc, pageNumber, exercisesRef.current).then((found) => { if (!cancelled) setSpots(found); });
+		return () => { cancelled = true; };
+	}, [doc, pageNumber, visible, exerciseLabels]);
+
 	/** Is the space under the region off-screen while the space above it is in view?
 	 *  A toolbar the learner has to scroll to find is not an easy way to ask. */
 	const prefersAbove = (region: BookRegion): boolean => {
@@ -209,6 +233,16 @@ export const PdfPage = memo(function PdfPage({ doc, pageNumber, width, size, vis
 		previousTop = top;
 		return { ...pin, top };
 	});
+	// One not found on the page sits at its top; boxes that would overlap are stacked.
+	let previousBox = -Infinity;
+	const exerciseBoxes = spots === null ? [] : exercises
+		.map((exercise) => ({ exercise, want: Math.max(0, (spots.get(exercise.id) ?? 0) * height - 12) }))
+		.sort((a, b) => a.want - b.want)
+		.map((box) => {
+			const top = Math.max(box.want, previousBox + MARKER_SPACING_PX);
+			previousBox = top;
+			return { ...box, top };
+		});
 	const outlined = threads.filter((thread) => thread.id === activeThreadId || thread.id === hovered);
 	const outlinedNotes = notes.filter((note) => note.id === activeNoteId || note.id === hovered);
 	/** On a narrow page the toolbar keeps its buttons and drops their labels. */
@@ -329,6 +363,17 @@ export const PdfPage = memo(function PdfPage({ doc, pageNumber, width, size, vis
 					</button>
 				);
 			})}
+			{exerciseBoxes.map(({ exercise, top }) => (
+				<button key={exercise.id} type="button" data-reader-control="" data-testid="reader-exercise-marker" data-status={exercise.status}
+					aria-label={exerciseHint(exercise)} title={exerciseHint(exercise)} style={{ top }}
+					onClick={() => onMarkExercise(exercise.id)}
+					className={`absolute right-full mr-2 flex size-6 cursor-pointer items-center justify-center rounded-md border transition-colors ${
+						exercise.status === "done" ? "border-success bg-success text-white"
+							: exercise.status === "review" ? "border-warning bg-card text-warning hover:bg-accent"
+								: "border-border bg-card text-muted-foreground hover:bg-accent hover:text-foreground"}`}>
+					{exercise.status === "done" ? <CheckIcon className="size-3.5" aria-hidden="true" /> : exercise.status === "review" ? <RotateCcwIcon className="size-3.5" aria-hidden="true" /> : null}
+				</button>
+			))}
 			{toolbar && (
 				<div
 					ref={toolbarElement}

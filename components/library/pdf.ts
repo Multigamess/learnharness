@@ -10,7 +10,7 @@
  * route, which serves them out of the installed package.
  */
 import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
-import type { BookImageInput, BookRegion } from "@/src/core";
+import { exerciseHeading, exerciseLabelKey, flattenOutline, type BookExercise, type BookImageInput, type BookRegion } from "@/src/core";
 
 export type { PDFDocumentProxy, PDFPageProxy };
 type PdfJs = typeof import("pdfjs-dist");
@@ -203,18 +203,55 @@ export interface OutlineEntry {
 	depth: number;
 }
 
-/** The document's bookmarks, flattened in reading order. */
+/** The document's bookmarks, flattened in reading order: the same list the server counts progress over. */
 export async function readOutline(doc: PDFDocumentProxy): Promise<OutlineEntry[]> {
-	const outline = await doc.getOutline().catch(() => null);
-	const entries: OutlineEntry[] = [];
-	const walk = (items: readonly { title: string; dest: unknown; items?: readonly unknown[] }[], depth: number) => {
-		for (const item of items) {
-			if (item.title?.trim()) entries.push({ title: item.title.trim(), dest: item.dest, depth });
-			if (Array.isArray(item.items) && depth < 6) walk(item.items as Parameters<typeof walk>[0], depth + 1);
+	return flattenOutline(await doc.getOutline().catch(() => null));
+}
+
+/**
+ * Where each exercise's heading sits on its page: the middle of the heading's line, as a
+ * fraction of the page's height from the top. The page's text lines are read with their
+ * positions and matched to the exercises by label, in order; one not found has no place.
+ */
+export async function exerciseSpots(doc: PDFDocumentProxy, pageNumber: number, exercises: readonly Pick<BookExercise, "id" | "label">[]): Promise<Map<string, number>> {
+	const spots = new Map<string, number>();
+	if (exercises.length === 0 || pageNumber < 1 || pageNumber > doc.numPages) return spots;
+	try {
+		const page = await doc.getPage(pageNumber);
+		const viewport = page.getViewport({ scale: 1 });
+		const content = await page.getTextContent();
+		const lines: { text: string; y: number }[] = [];
+		let text = "";
+		let middle: number | null = null;
+		const close = () => {
+			if (text.trim() && middle !== null) lines.push({ text, y: middle });
+			text = "";
+			middle = null;
+		};
+		for (const item of content.items) {
+			if (!("str" in item)) continue;
+			if (middle === null && item.str.trim()) {
+				const [a = 0, b = 0, , , x = 0, y = 0] = item.transform as number[];
+				const [, top = 0] = viewport.convertToViewportPoint(x, y);
+				// From the baseline up by a third of the font size: the middle of lowercase letters.
+				middle = Math.min(1, Math.max(0, (top - (Math.hypot(a, b) || 10) * 0.35) / viewport.height));
+			}
+			text += item.str;
+			if (item.hasEOL) close();
 		}
-	};
-	if (Array.isArray(outline)) walk(outline as Parameters<typeof walk>[0], 0);
-	return entries;
+		close();
+		const waiting = new Map<string, string[]>();
+		for (const exercise of exercises) {
+			const key = exerciseLabelKey(exercise.label);
+			waiting.set(key, [...(waiting.get(key) ?? []), exercise.id]);
+		}
+		for (const line of lines) {
+			const heading = exerciseHeading(line.text);
+			const id = heading ? waiting.get(exerciseLabelKey(heading.label))?.shift() : undefined;
+			if (id) spots.set(id, line.y);
+		}
+	} catch { /* no places: the boxes stack at the top of the page */ }
+	return spots;
 }
 
 /** Resolve an outline destination to a 1-based page number, or null. */

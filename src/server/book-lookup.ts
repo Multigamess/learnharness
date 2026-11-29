@@ -11,6 +11,8 @@
 import * as fs from "node:fs";
 import type { BookStore } from "../core/ports.ts";
 import type { BookRecord } from "../core/books.ts";
+import type { BookContentsEntry } from "../core/book-contents.ts";
+import { flattenOutline } from "../core/book-progress.ts";
 import type { BookLookup } from "../agent/book-reader.ts";
 import { processImage } from "../agent/image-processing/index.ts";
 import type { PiEngine } from "../agent/models.ts";
@@ -86,6 +88,30 @@ export async function bookHasOutline(book: BookRecord): Promise<boolean> {
 		}
 	} catch {
 		return false;
+	}
+}
+
+/** The PDF's own bookmarks, flattened as the reader flattens them, each with its page when its
+ *  destination resolves; [] for a PDF without any or one too large to read whole. Throws when the
+ *  file cannot be opened. */
+export async function bookOutlineEntries(book: BookRecord): Promise<BookContentsEntry[]> {
+	if (fs.statSync(book.path).size > MAX_TEXT_INDEX_BYTES) return [];
+	const { doc, task } = await openPdfBytes(new Uint8Array(await fs.promises.readFile(book.path)));
+	try {
+		const entries: BookContentsEntry[] = [];
+		for (const { title, dest, depth } of flattenOutline(await doc.getOutline().catch(() => null))) {
+			let page: number | undefined;
+			try {
+				const explicit = typeof dest === "string" ? await doc.getDestination(dest) : dest;
+				const target = Array.isArray(explicit) ? explicit[0] as unknown : undefined;
+				if (typeof target === "number" && Number.isInteger(target) && target >= 0 && target < doc.numPages) page = target + 1;
+				else if (target && typeof target === "object") page = (await doc.getPageIndex(target as Parameters<typeof doc.getPageIndex>[0])) + 1;
+			} catch { /* listed without a page */ }
+			entries.push({ title, depth, label: "", ...(page !== undefined ? { page } : {}) });
+		}
+		return entries;
+	} finally {
+		await task.destroy().catch(() => {});
 	}
 }
 

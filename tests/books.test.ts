@@ -812,6 +812,7 @@ describe("book service: courses", () => {
 		};
 		const book = (id: string, title: string, courseId: string | undefined, dueCount: number): BookSummary => ({
 			id, title, path: `C:/${id}.pdf`, addedAt: at, threadCount: 0, highlightCount: 0, entryCount: dueCount + 1, dueCount, noteCount: 0, available: true, copied: false,
+			progress: { sectionsDone: 0, sectionsTotal: 0, exercisesDone: 0, exercisesToReview: 0, exercisesTotal: 0 },
 			...(courseId ? { courseId } : {}),
 		});
 		const page = { links: [{ label: "Teacher", url: "https://math.example.edu/" }], notes: "Exam in January", updatedAt: at };
@@ -1228,5 +1229,170 @@ describe("companion instructions", () => {
 		assert.match(instructions, /## Formatting/);
 		assert.ok(instructions.indexOf("## Reading companion") < instructions.indexOf("## Voice"));
 		assert.ok(instructions.trimEnd().endsWith("separate parts."));
+	});
+});
+
+describe("book progress: sections and exercises", () => {
+	it("reads exercise headings as sheets and books print them, and leaves sentences alone", () => {
+		const heading = core.exerciseHeading;
+		assert.deepEqual(heading("Exercice 1 : Intérieur et Adhérence"), { label: "Exercice 1", title: "Intérieur et Adhérence" });
+		assert.deepEqual(heading("## Exercice I.8.1 (Th´eor`eme de Morera (1889)). Soit f une fonction"), { label: "Exercice I.8.1", title: "Théorème de Morera (1889)" });
+		assert.deepEqual(heading("Exercice II.7.3. D´eterminer les pˆoles et r´esidus"), { label: "Exercice II.7.3", title: "Déterminer les pôles et résidus" });
+		assert.deepEqual(heading("**EXERCICE 4**"), { label: "Exercice 4", title: "" });
+		assert.deepEqual(heading("Probl`eme 2 — Séries de Fourier"), { label: "Problème 2", title: "Séries de Fourier" });
+		assert.deepEqual(heading("Exercise 2.4. Show that every compact metric space is complete."), { label: "Exercise 2.4", title: "Show that every compact metric space is complete" });
+		assert.deepEqual(heading("Ex. 5 ⋆⋆ Calculer"), { label: "Ex. 5", title: "Calculer" });
+		for (const line of ["exercice 3 montre que f est continue", "Exercice 3, on a vu que", "Exercice 3 (suite)", "Exercices", "Exemple 2.1", "Ex 4", "Exercice Intérieur"]) {
+			assert.equal(heading(line), null, line);
+		}
+		assert.equal(core.exerciseLabelKey("Exercice II.7.3"), "exercice_2_7_3");
+		assert.equal(core.exerciseLabelKey("Exercice 2.7.3"), "exercice_2_7_3");
+		assert.equal(core.exerciseNumber("Exercice I.2.4"), "I.2.4");
+	});
+
+	it("lists a text's exercises once each, skipping the contents and the solutions of those already listed", () => {
+		const pages = [
+			"Sommaire\n1 Espaces métriques 3\n2 Exercices 5\n3 Corrigés 9",
+			"Exercice 1 : Intérieur\nSoit A une partie.\nExercice 2.\nMontrer que la suite converge.\nExercice 2. (repeated on the page)",
+			"Correction.\nExercice 1. Soit x dans A.\nExercice 2. On écrit",
+			"Partiel 2025\nExercice 1. Soit f continue.",
+		];
+		assert.deepEqual(core.findExercises(pages).map((found) => [found.id, found.label, found.title, found.page]), [
+			["x-exercice_1-1", "Exercice 1", "Intérieur", 2],
+			["x-exercice_2-1", "Exercice 2", "Montrer que la suite converge.", 2],
+			// Both solved: the third paper's Exercice 1 is a new exercise.
+			["x-exercice_1-2", "Exercice 1", "Soit f continue", 4],
+		]);
+	});
+
+	it("keys sections by their place in the contents, and ticks a part with its sections", () => {
+		const entries = [
+			{ title: "Chapitre I — Fonctions holomorphes", depth: 0, label: "", page: 3 },
+			{ title: "Définitions", depth: 1, label: "", page: 3 },
+			{ title: "Exercices", depth: 1, label: "", page: 7 },
+			{ title: "Chapitre II", depth: 0, label: "", page: 11 },
+			{ title: "Exercices", depth: 1, label: "", page: 15 },
+		];
+		const keys = core.sectionKeys(entries);
+		assert.deepEqual(keys, ["/chapitreifonctionsholomorphes", "/chapitreifonctionsholomorphes/definitions", "/chapitreifonctionsholomorphes/exercices", "/chapitreii", "/chapitreii/exercices"]);
+		assert.deepEqual(core.sectionKeys([{ title: "Exercices", depth: 0 }, { title: "Exercices", depth: 0 }]), ["/exercices", "/exercices#2"]);
+		// Ticking a chapter ticks its sections; the last section of a part ticks the part.
+		let done = core.toggleSection(entries, [], 0);
+		assert.deepEqual(done, keys.slice(0, 3));
+		done = core.toggleSection(entries, done, 4);
+		assert.deepEqual(done, keys);
+		// Unticking a section unticks the part above it, not its other sections.
+		done = core.toggleSection(entries, done, 1);
+		assert.deepEqual(done, [keys[2], keys[3], keys[4]]);
+		// By pages: chapter II runs from page 11 to the end (page 20): 10 of the 18 pages from page 3.
+		const progress = core.sectionProgress(entries, core.toggleSection(entries, [], 3), 20);
+		assert.equal(progress.done, 2);
+		assert.equal(progress.total, 5);
+		assert.equal(Math.round((progress.read ?? 0) * 18), 10);
+		// Without pages, the share of entries.
+		assert.equal(core.sectionProgress(entries.map(({ page, ...rest }) => { void page; return rest; }), [keys[0]!]).read, 1 / 5);
+		assert.equal(core.sectionAtPage(entries, 8), 0);
+		assert.equal(core.sectionAtPage(entries, 2), null);
+	});
+
+	it("merges a new search over the learner's marks", () => {
+		const found = [{ id: "x-exercice_1-1", label: "Exercice 1", title: "A", page: 1 }, { id: "x-exercice_2-1", label: "Exercice 2", title: "B", page: 2 }];
+		const previous = [
+			{ id: "x-exercice_1-1", label: "Exercice 1", title: "old", page: 1, status: "done" as const },
+			{ id: "x-exercice_9-1", label: "Exercice 9", title: "", page: 5, status: "review" as const },
+			{ id: "x-exercice_8-1", label: "Exercice 8", title: "", page: 5, status: "todo" as const },
+			{ id: "bx_abc_12345678", label: "Exo du cours", title: "", page: 2, status: "todo" as const, added: true as const },
+		];
+		assert.deepEqual(core.mergeExercises(previous, found, ["x-exercice_2-1"]).map((exercise) => [exercise.id, exercise.status, exercise.title]), [
+			["x-exercice_1-1", "done", "A"],
+			["bx_abc_12345678", "todo", ""],
+			["x-exercice_9-1", "review", ""],
+		]);
+		assert.deepEqual(core.parseBookExerciseInput({ label: "  Exercice   12 ", page: 3 }), { label: "Exercice 12", page: 3 });
+		assert.throws(() => core.parseBookExerciseInput({ label: " ", page: 3 }), BookInputError);
+		assert.throws(() => core.parseBookExerciseUpdate({ status: "finished" }), BookInputError);
+		assert.throws(() => core.parseBookSectionsUpdate({ sections: ["no-slash"] }), BookInputError);
+		assert.equal(core.nextExerciseStatus("todo"), "done");
+		assert.equal(core.nextExerciseStatus("done"), "review");
+		assert.equal(core.nextExerciseStatus("review"), "todo");
+	});
+
+	const sheet = (): TinyPage[] => [
+		{ runs: [
+			{ text: "Feuille de TD 1", x: 72, y: 720, size: 16 },
+			{ text: "Exercice 1 : Interieur et adherence", x: 72, y: 680 },
+			{ text: "Soit A une partie de R.", x: 72, y: 660 },
+			{ text: "Exercice 2 : Suites", x: 72, y: 620 },
+			{ text: "Montrer que la suite converge.", x: 72, y: 600 },
+		] },
+		{ runs: [
+			{ text: "Exercice 3.", x: 72, y: 700 },
+			{ text: "Calculer l'integrale.", x: 72, y: 680 },
+		] },
+	];
+	function progressService(outline: BookContents["entries"] = []) {
+		const faux = createFauxCore({});
+		const engine: PiEngine = { model: faux.getModel(), streamFn: faux.streamSimple };
+		let outlineReads = 0;
+		const service = createBookService({
+			bookStore, engineFor: async () => engine, instructions: () => "", resolvePath: (input) => fs.realpathSync.native(input),
+			readOutline: async () => { outlineReads++; return outline; },
+		});
+		return { service, outlineReads: () => outlineReads };
+	}
+	const writeSheet = (name: string): string => {
+		const file = path.join(TMP_DATA, name);
+		fs.writeFileSync(file, tinyPdf(sheet()));
+		return fs.realpathSync.native(file);
+	};
+	type Detail = { progress: import("../src/core/index.ts").BookProgress; sections: BookContents["entries"] };
+
+	it("finds a sheet's exercises the first time, marks them, and keeps the marks through a new search", async () => {
+		const { service, outlineReads } = progressService();
+		const id = await addBook(service, writeSheet("progress-sheet.pdf"));
+		const first = await (await service.progress(id)).json() as Detail;
+		assert.deepEqual(first.progress.exercises.map((exercise) => [exercise.label, exercise.title, exercise.page, exercise.status]), [
+			["Exercice 1", "Interieur et adherence", 1, "todo"],
+			["Exercice 2", "Suites", 1, "todo"],
+			["Exercice 3", "Calculer l'integrale.", 2, "todo"],
+		]);
+		assert.deepEqual(first.sections, []);
+		await service.progress(id);
+		assert.equal(outlineReads(), 1, "read once");
+
+		assert.equal(service.markExercise(id, "x-exercice_1-1", "done").status, 200);
+		assert.equal(service.markExercise(id, "x-exercice_2-1", "review").status, 200);
+		assert.equal(service.markExercise(id, "x-exercice_7-1", "done").status, 404);
+		const added = await service.addExercise(id, { label: "Exo bonus", page: 2 }).json() as { progress: Detail["progress"] };
+		assert.deepEqual(added.progress.exercises.map((exercise) => exercise.label), ["Exercice 1", "Exercice 2", "Exercice 3", "Exo bonus"]);
+		assert.equal(service.removeExercise(id, "x-exercice_3-1").status, 200);
+
+		const again = await (await service.progress(id, { findAgain: true })).json() as Detail;
+		assert.deepEqual(again.progress.exercises.map((exercise) => [exercise.label, exercise.status]), [["Exercice 1", "done"], ["Exercice 2", "review"], ["Exo bonus", "todo"]]);
+		assert.deepEqual(again.progress.dismissed, ["x-exercice_3-1"]);
+		assert.equal(outlineReads(), 2);
+
+		const summary = service.list().find((book) => book.id === id)!;
+		assert.deepEqual(summary.progress, { sectionsDone: 0, sectionsTotal: 0, exercisesDone: 2, exercisesToReview: 1, exercisesTotal: 3 });
+		assert.equal((await service.progress("book_nope_00000000")).status, 404);
+		assert.equal(service.addExercise(id, { label: "Far away", page: 99 }).status, 200, "the page count is not known until the reader reports it");
+	});
+
+	it("counts a book's reading over its bookmarks, by pages", async () => {
+		const outline = [
+			{ title: "Chapter 1", depth: 0, label: "", page: 1 },
+			{ title: "Chapter 2", depth: 0, label: "", page: 2 },
+		];
+		const { service } = progressService(outline);
+		const id = await addBook(service, writeSheet("progress-book.pdf"));
+		const { sections } = await (await service.progress(id)).json() as Detail;
+		assert.deepEqual(sections, outline);
+		const keys = core.sectionKeys(outline);
+		assert.equal(service.setSections(id, [keys[1]!]).status, 200);
+		service.update(id, { pageCount: 2 });
+		const summary = service.list().find((book) => book.id === id)!;
+		assert.equal(summary.progress.read, 0.5);
+		assert.equal(summary.progress.sectionsDone, 1);
+		assert.equal(summary.progress.sectionsTotal, 2);
 	});
 });

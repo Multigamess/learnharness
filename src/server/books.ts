@@ -31,13 +31,17 @@ import {
 } from "../core/books.ts";
 import {
 	contentsText, findContentsPages, parseContentsText, placeContentsEntries, sanitizeContentsReply,
-	type BookContents, type ListedContentsEntry,
+	type BookContents, type BookContentsEntry, type ListedContentsEntry,
 } from "../core/book-contents.ts";
+import {
+	BOOK_EXERCISES_MAX, bookProgressSummary, bookSections, emptyBookProgress, findExercises, insertExercise, isBookExerciseId, mergeExercises, newBookExerciseId,
+	type BookExercise, type BookExerciseStatus, type BookProgress, type BookProgressDetail,
+} from "../core/book-progress.ts";
 import { resolveSlot } from "../core/settings-resolution.ts";
 import type { Locale } from "../core/i18n.ts";
 import { modelsNotConfigured, providerKeyMissing as providerKeyMissingEnvelope } from "../core/settings.ts";
 import { composeBookReaderInstructions, describeBookEntry, listBookContents, streamBookAnswer, type BookLookup, type BookModelImage, type BookModelTurn } from "../agent/book-reader.ts";
-import { bookHasOutline, bookPageTexts, createBookLookup } from "./book-lookup.ts";
+import { bookHasOutline, bookOutlineEntries, bookPageTexts, createBookLookup } from "./book-lookup.ts";
 import { detectSupportedImageMimeType, processImage } from "../agent/image-processing/index.ts";
 import { piEngineForSpec, type PiEngine } from "../agent/models.ts";
 import { isSubscriptionProvider } from "../agent/subscription-connections.ts";
@@ -77,6 +81,10 @@ export interface BookServiceDeps {
 	hasOutline?: (book: BookRecord) => Promise<boolean>;
 	/** Read the contents of each new book without bookmarks as soon as it is added. */
 	autoContents?: boolean;
+	/** The PDF's bookmarks with their pages, for counting progress. Defaults to opening it. */
+	readOutline?: (book: BookRecord) => Promise<BookContentsEntry[]>;
+	/** Read each new book's bookmarks and look for its exercises as soon as it is added. */
+	autoProgress?: boolean;
 }
 
 type ContentsOutcome = { ok: true; contents: BookContents } | { ok: false; status: number; error: string };
@@ -118,6 +126,16 @@ export interface BookService {
 	deleteNote(id: string, noteId: string): Response;
 	/** Read the book's printed contents page into a clickable contents; kept on the record. `rebuild` reads it again. */
 	buildContents(id: string, options?: { rebuild?: boolean }): Promise<Response>;
+	/** The learner's progress and the sections it is counted over; the bookmarks and the exercises
+	 *  are read from the PDF the first time. `findAgain` reads them again, the marks kept. */
+	progress(id: string, options?: { findAgain?: boolean }): Promise<Response>;
+	/** Replace the finished sections. */
+	setSections(id: string, sections: string[]): Response;
+	markExercise(id: string, exerciseId: string, status: BookExerciseStatus): Response;
+	/** An exercise the text search missed. */
+	addExercise(id: string, input: { label: string; page: number }): Response;
+	/** Take an exercise off the list; one found in the text stays off when the text is searched again. */
+	removeExercise(id: string, exerciseId: string): Response;
 	/** Resolves when the thread's current answer, if any, has been saved. */
 	settled(id: string, threadId: string): Promise<void>;
 }
@@ -206,6 +224,7 @@ function summarize(book: BookRecord): BookSummary {
 		highlightCount: book.highlights?.length ?? 0, available: isAvailable(book),
 		entryCount: book.entries?.length ?? 0, dueCount: (book.entries ?? []).filter((entry) => isEntryDue(entry, new Date())).length,
 		noteCount: book.notes?.length ?? 0,
+		progress: bookProgressSummary(book),
 		copied: book.copied === true,
 		...(book.sourcePath !== undefined ? { sourcePath: book.sourcePath } : {}),
 		...(book.courseId !== undefined ? { courseId: book.courseId } : {}),
@@ -305,6 +324,7 @@ export function createBookService(deps: BookServiceDeps): BookService {
 		};
 		store.saveBook(book);
 		readContentsInBackground(id);
+		readProgressInBackground(id);
 		return Response.json({ book: summarize(book), existing: false }, { status: 201 });
 	}
 
@@ -338,10 +358,12 @@ export function createBookService(deps: BookServiceDeps): BookService {
 			const { courseId: filedUnder, ...rest } = current;
 			const filed: BookRecord = input.courseId === undefined ? current : input.courseId === null ? rest : { ...rest, courseId: input.courseId };
 			void filedUnder;
-			// Another file: the contents read from the old one no longer apply.
-			const { contents: readFromOld, ...unread } = filed;
+			// Another file: the contents and bookmarks read from the old one no longer apply, and
+			// its exercises are looked for again (the marks are kept).
+			const { contents: readFromOld, outline: bookmarksOfOld, ...unread } = filed;
 			void readFromOld;
-			const book: BookRecord = different ? unread : filed;
+			void bookmarksOfOld;
+			const book: BookRecord = !different ? filed : unread.progress ? { ...unread, progress: { ...unread.progress, foundAt: undefined } } : unread;
 			return {
 			...book,
 			...(input.title !== undefined ? { title: input.title } : {}),
@@ -404,6 +426,7 @@ export function createBookService(deps: BookServiceDeps): BookService {
 		};
 		store.saveBook(book);
 		readContentsInBackground(id);
+		readProgressInBackground(id);
 		return Response.json({ book: summarize(book), existing: false }, { status: 201 });
 	}
 
@@ -471,6 +494,107 @@ export function createBookService(deps: BookServiceDeps): BookService {
 	/** A new book's contents are read while the learner gets to it; only for a PDF without bookmarks. */
 	function readContentsInBackground(id: string): void {
 		if (deps.autoContents) void contentsOnce(id, true);
+	}
+
+	// ── progress: finished sections, done exercises ───────────────────────
+	const readOutline = deps.readOutline ?? bookOutlineEntries;
+	const preparingProgress = new Map<string, Promise<void>>();
+
+	/** What progress is counted over, read once: the PDF's bookmarks, and the exercises its text heads. */
+	async function prepareProgress(id: string, findAgain: boolean): Promise<void> {
+		const book = store.getBook(id);
+		if (!book || !locatePdf(book)) return;
+		const now = new Date().toISOString();
+		if (book.outline === undefined || findAgain) {
+			try {
+				const entries = await readOutline(book);
+				store.updateBook(id, (current) => ({ ...current, outline: { entries, readAt: now } }));
+			} catch (err) {
+				console.error(`[book ${id}] reading the bookmarks failed:`, err);
+			}
+		}
+		if (book.progress?.foundAt === undefined || findAgain) {
+			// A scan, or a PDF too large to index, has no text: nothing is found, and nothing is retried until asked.
+			const pages = await bookPageTexts(book, store);
+			const found = Array.isArray(pages) ? findExercises(pages) : [];
+			store.updateBook(id, (current) => {
+				const progress = current.progress ?? emptyBookProgress();
+				return { ...current, progress: { ...progress, exercises: mergeExercises(progress.exercises, found, progress.dismissed), foundAt: now } };
+			});
+		}
+	}
+
+	/** One preparation per book at a time; a search asked for during one runs after it. */
+	function progressOnce(id: string, findAgain = false): Promise<void> {
+		const running = preparingProgress.get(id);
+		if (running) return findAgain ? running.then(() => progressOnce(id, true)) : running;
+		const work = prepareProgress(id, findAgain)
+			.catch((err) => console.error(`[book ${id}] preparing the progress failed:`, err))
+			.finally(() => preparingProgress.delete(id));
+		preparingProgress.set(id, work);
+		return work;
+	}
+
+	function readProgressInBackground(id: string): void {
+		if (deps.autoProgress) void progressOnce(id);
+	}
+
+	async function progress(id: string, options: { findAgain?: boolean } = {}): Promise<Response> {
+		if (!store.getBook(id)) return error("Unknown book", 404);
+		await progressOnce(id, options.findAgain === true);
+		const book = store.getBook(id);
+		if (!book) return error("Unknown book", 404);
+		const detail: BookProgressDetail = { progress: book.progress ?? emptyBookProgress(), sections: bookSections(book) };
+		return Response.json(detail);
+	}
+
+	/** Apply a change to a book's progress; a Response from the change refuses it. */
+	function saveProgress(id: string, change: (current: BookProgress) => BookProgress | Response): Response {
+		let refusal: Response | undefined;
+		let saved: BookProgress | undefined;
+		const book = store.updateBook(id, (current) => {
+			const outcome = change(current.progress ?? emptyBookProgress());
+			if (outcome instanceof Response) { refusal = outcome; return current; }
+			saved = outcome;
+			return { ...current, progress: outcome };
+		});
+		if (!book) return error("Unknown book", 404);
+		return refusal ?? Response.json({ progress: saved });
+	}
+
+	function setSections(id: string, sections: string[]): Response {
+		return saveProgress(id, (current) => ({ ...current, sections }));
+	}
+
+	function markExercise(id: string, exerciseId: string, status: BookExerciseStatus): Response {
+		if (!isBookExerciseId(exerciseId)) return error("Unknown exercise", 404);
+		const at = new Date().toISOString();
+		return saveProgress(id, (current) => current.exercises.some((exercise) => exercise.id === exerciseId)
+			? { ...current, exercises: current.exercises.map((exercise) => exercise.id === exerciseId ? { ...exercise, status, markedAt: at } : exercise) }
+			: error("Unknown exercise", 404));
+	}
+
+	function addExercise(id: string, input: { label: string; page: number }): Response {
+		const book = store.getBook(id);
+		if (!book) return error("Unknown book", 404);
+		if (book.pageCount !== undefined && input.page > book.pageCount) return error("That page is not in the book.", 400);
+		const exercise: BookExercise = { id: newBookExerciseId(), label: input.label, title: "", page: input.page, status: "todo", added: true };
+		return saveProgress(id, (current) => current.exercises.length >= BOOK_EXERCISES_MAX
+			? error(`A book lists at most ${BOOK_EXERCISES_MAX} exercises.`, 400)
+			: { ...current, exercises: insertExercise(current.exercises, exercise) });
+	}
+
+	function removeExercise(id: string, exerciseId: string): Response {
+		if (!isBookExerciseId(exerciseId)) return error("Unknown exercise", 404);
+		return saveProgress(id, (current) => {
+			const exercise = current.exercises.find((candidate) => candidate.id === exerciseId);
+			if (!exercise) return error("Unknown exercise", 404);
+			return {
+				...current,
+				exercises: current.exercises.filter((candidate) => candidate.id !== exerciseId),
+				dismissed: exercise.added ? current.dismissed : [...new Set([...current.dismissed, exerciseId])],
+			};
+		});
 	}
 
 	function remove(id: string): boolean {
@@ -877,6 +1001,7 @@ export function createBookService(deps: BookServiceDeps): BookService {
 
 	return { list, get, add, update, upload, remove, file, image, ask, stop, deleteThread, addHighlight, updateHighlight, deleteHighlight,
 		addEntry, updateEntry, deleteEntry, reviewEntry, addNote, updateNote, deleteNote, buildContents,
+		progress, setSections, markExercise, addExercise, removeExercise,
 		settled: (id, threadId) => runs.get(runKey(id, threadId))?.settled ?? Promise.resolve() };
 }
 
@@ -901,7 +1026,7 @@ async function productionEngineFor(slotName: "strong" | "cheap" = "strong"): Pro
 interface BookGlobal { __lhBookService?: BookService }
 /** One service per process: route modules compile separately, runs must not. */
 export const books: BookService = ((globalThis as typeof globalThis & BookGlobal).__lhBookService ??= createBookService({
-	bookStore: stores.bookStore, engineFor: () => productionEngineFor("strong"), autoContents: true,
+	bookStore: stores.bookStore, engineFor: () => productionEngineFor("strong"), autoContents: true, autoProgress: true,
 	instructions: (lookup) => composeBookReaderInstructions(effectiveSettings().agent.prompts, lookup, effectiveSettings().general.language),
 	locale: () => effectiveSettings().general.language,
 }));

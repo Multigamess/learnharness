@@ -65,6 +65,7 @@ User and developer guide: `docs/library.md`. Keep it current when behaviour chan
 | File storage | `src/store/books.ts` |
 | Service (library, PDF bytes, threads, highlights, bank) | `src/server/books.ts` |
 | Book text index, search, page rendering for lookups | `src/server/book-lookup.ts` |
+| Progress: section keys, ticking, reading by pages, the exercise heading detector, merging a new search (all pure) | `src/core/book-progress.ts`; service `progress`, `setSections`, `markExercise`, `addExercise`, `removeExercise` in `src/server/books.ts`; bookmarks read on the server by `bookOutlineEntries` in `src/server/book-lookup.ts`; routes `app/api/books/[id]/progress/**`; UI `components/library/exercise-list.tsx`, `use-book-progress.ts`, `progress-bar.tsx`, the boxes in `pdf-page.tsx` |
 | Contents from the printed contents page (finding the pages, line parser, placing printed page numbers, checking the model's list; all pure) | `src/core/book-contents.ts`; service `buildContents` in `src/server/books.ts`; model call `listBookContents` in `src/agent/book-reader.ts`; route `app/api/books/[id]/contents` |
 | Model call, lookup tools, instructions | `src/agent/book-reader.ts` |
 | pdf.js asset allowlist | `src/server/pdfjs-assets.ts` |
@@ -72,7 +73,7 @@ User and developer guide: `docs/library.md`. Keep it current when behaviour chan
 | Courses (folders and books read as one view; the only thing stored is each course's own page of links and notes) | `src/server/courses.ts`, store `src/store/courses.ts`, page section `components/library/course-info.tsx` |
 | Routes | `app/api/books/**`, `app/api/courses/**`, `app/library/**` (reader `[id]`, course page `course/[id]`), `app/pdfjs/[...file]` |
 | Reader UI | `components/library/` (`book-reader.tsx`, `pdf-page.tsx`, `thread-panel.tsx`, `use-book-threads.ts`, `pdf.ts`, `images.ts`, `library-screen.tsx`, `course-screen.tsx`, `pick-pdf.tsx`) |
-| Tests | `tests/books.test.ts` (67 tests, faux provider). It sets its own temp data folder before importing anything that loads the config: add server imports there as late `await import(...)`, never as static imports. |
+| Tests | `tests/books.test.ts` (73 tests, faux provider). It sets its own temp data folder before importing anything that loads the config: add server imports there as late `await import(...)`, never as static imports. |
 
 Touch points in upstream files (expect merge work when pulling upstream): `components/sidebar.tsx`, `components/side-thread.tsx` (follows the answer through `components/use-follow-bottom.ts`), `docs/README.md`, `next.config.ts`, `src/core/index.ts`, `src/core/ports.ts`, `src/server/index.ts`, `src/server/stores.ts`, `tests/provider-tracing.test.ts`.
 
@@ -99,6 +100,11 @@ Touch points in upstream files (expect merge work when pulling upstream): `compo
 - **Brain teasers:** one click on a selection, or the lightbulb in the top bar for the whole page. The companion poses one small intuition problem and then checks the learner's answer in the same thread.
 - **Notes:** a remark pinned to a region: Markdown with LaTeX, saved as typed (the reader owns the debounce), plus pasted, dropped or picked pictures re-encoded in the browser. Never sent to a model. An empty note is discarded on leaving it.
 - **Courses:** the Library lists the top-level session folders as courses; a course page shows its PDFs and its sessions. Creating, renaming and filing sessions go through the existing `POST /api/graph/sources`; books carry `courseId`.
+- **Progress** (asked by the owner on 2026-11-29: "un système de suivi de progression dans un livre et aussi dans les pdf de tds (cocher les exos faits)"). Built the same day with my defaults, not yet confirmed by them:
+  - **Sections read:** a box on every Contents entry (bookmarks or printed contents). Ticking a part ticks its sections; the last section ticks the part; unticking a section unticks the parts above. Stored as keys built from the folded titles of the entry and its parents ("#2" for a repeated title under one parent), so marks survive re-reading the same contents. "Read: N %" is counted by pages: an entry runs to the next entry at its level or above.
+  - **Exercises:** found in the extracted text by an algorithm, no model: a capitalized line starting "Exercice/Exercise/Exo/Ex./Problème/Problem…" plus a number (3, 2.4, I.2.4). Contents pages skipped; one per label per page. After a solutions heading ("Correction", "Corrigés", "Solutions", "Indications"), a label already listed is its solution, until each has had one; then the same label is a new exercise (exam papers that restart at 1). Ids are the folded label (roman numbers as digits) plus the occurrence, so a new search keeps the marks. Checked on the owner's PDFs: TD1-e 9 of 9; the calcul book 113, the remaining "Exercice" lines all being corrections; the topology course has none.
+  - Each exercise is `todo`, `done` or `review` ("to go over again"). A box in the page's left margin, placed on the heading line by reading the page's text positions in the browser (`exerciseSpots`), cycles them. The Exercises list (checklist button in the top bar, or the second tab of the side list) groups them by chapter, or by page without contents. It has filters, and it can remove an exercise (one found in the text stays removed when the text is searched again), add one by hand on the page in view, and search the text again.
+  - The server reads the PDF's bookmarks with their pages once (`book.outline`) and searches the text once (`progress.foundAt`): when the book is added, or on the first `GET /progress`. The Library and course pages show "Read: N %" and "Exercises: d/n" under each book. I checked the screens in Chrome on TD1-e and the calcul book, ticking and unticking one item each, so their data is back as it was.
 - **A course's own page** (asked by the owner on 2026-11-29: "the teacher's site links, some info if needed"): an "About this course" section at the top of the course page, with links (name optional, http/https/mailto only, `https://` added when missing) and free notes in Markdown with LaTeX. Edited in a form, saved on Save or Ctrl+Enter (`PATCH /api/courses/:id`), never sent to a model. My defaults, not yet confirmed: explicit Save rather than saving as typed; the section sits above the material.
 
 - **Dictation in the reader:** the panel's `Composer` (questions, follow-ups, explanations, recalls, teaser answers) carries upstream's `DictationBar`, through `useDictation` with an explicit destination. It needs a Deepgram key. I only saw the bar idle; on 2026-11-28 the owner then set up Deepgram and reported that dictation works ("j'ai utilisé deepgram c'est bon"), without saying in which window. Never click it in browser automation: it asks for the microphone permission.
@@ -109,7 +115,7 @@ Thread modes: absent (ask), `"explain"`, `"recall"` (with `entryId`), `"teaser"`
 
 Local files under `data/` (git-ignored, no backup, no sync; override with `LH_DATA_DIR`):
 
-- `data/books/<id>/book.json`: the whole record (book, `courseId`, threads, highlights, bank entries with their review history, notes, `contents` read from the printed contents page), rewritten on each change.
+- `data/books/<id>/book.json`: the whole record (book, `courseId`, threads, highlights, bank entries with their review history, notes, `contents` read from the printed contents page, `outline` (the PDF's bookmarks with pages), `progress` (finished section keys, exercises with status, removed exercise ids)), rewritten on each change.
 - `data/books/<id>/images/<sha256>.png|jpg`: region and page captures and note pictures, stored once per content.
 - `data/books/<id>/text.json`: extracted page text for search.
 - `data/books/<id>/book.pdf`: the app's own copy of the PDF, for books that keep one. The store reads such a book with this file's current location as its `path`, so the data folder can move.
@@ -118,7 +124,7 @@ Local files under `data/` (git-ignored, no backup, no sync; override with `LH_DA
 
 Known limit: one JSON blob per book, and no cross-book view (for example "everything due across all books") without reading every record.
 
-This checkout is a fresh clone (set up on 2026-11-28 with `npm ci`), so its `data/` holds a new profile: the books of the earlier profile (`Abstract Algebra`, `sample-book`) are not in it. Its library holds `Calcul différentiel et analyse complexe` (`book_mx12qjk6_99877167`, 247 pages, a copy in the app, a French LaTeX course with no bookmarks and no page labels; its contents were read by the model on 2026-11-29: 71 entries, all placed). The owner connected the models in this profile on 2026-11-29. `tests/helpers/tiny-pdf.ts` can generate test PDFs.
+This checkout is a fresh clone (set up on 2026-11-28 with `npm ci`), so its `data/` holds a new profile: the books of the earlier profile (`Abstract Algebra`, `sample-book`) are not in it. Its library holds `Calcul différentiel et analyse complexe` (`book_mx13l820_9b3de5ed`, 247 pages, a copy in the app, a French LaTeX course with no bookmarks and no page labels; its contents were read by the model on 2026-11-29: 71 entries, all placed). It also holds `Topologie-générale-et-calcul-différentiel` (`book_mx1y7dir_a0d9625c`, 127 pages, with bookmarks) and the problem sheet `TD1-e` (`book_mx2all95_adb89769`, 5 pages, 9 exercises). The owner connected the models in this profile on 2026-11-29. `tests/helpers/tiny-pdf.ts` can generate test PDFs.
 
 ## Interface language (English / French)
 
@@ -135,9 +141,9 @@ Guide: `docs/i18n.md`. The owner asked on 2026-11-28 for a French/English switch
 
 ## Current state
 
-- Everything above is committed and pushed to `origin/main` (2026-11-29: a course's own page, contents from the printed contents page, and the desktop launcher waiting for the dev server).
+- Everything above is committed and pushed to `origin/main` (2026-11-29), except **progress**, which is not committed yet: ask before committing it.
 - **Logo (owner's choice, 2026-11-28):** option E of eight proposals, a small white knowledge graph (four nodes) on a blue squircle, iOS style. Source `build/icon-flat.svg` (plus `build/icon-small.svg` for 24 px and below), rendered to `build/icon.ico` and `build/icon.png` by `node scripts/make-icons.mjs`; browser tab icon `app/icon.svg`; one-colour sidebar mark `components/lh-mark.tsx`. The Mac icon (`build/icon.icon`, `build/icon.icns`) still holds upstream's logo: rebuilding it needs Apple's tools.
-- Typecheck and lint are clean; `tests/books.test.ts` passes 67 of 67 and `tests/i18n.test.ts` 11 of 11.
+- Typecheck and lint are clean; `tests/books.test.ts` passes 73 of 73 and `tests/i18n.test.ts` 11 of 11.
 - `desktop:dev` (`scripts/desktop-dev.mjs`) waits up to 3 minutes for the dev server before opening the window: the shell's own 30-second budget ran out once while `npm run dev` was still building the core plugins on a machine short of memory.
 - Not yet seen on screen by me: the course page's "About this course" section, and the contents list in the reader (the contents were checked through the API only).
 - The earlier profile's settings were set to French; this new profile's settings may not be.

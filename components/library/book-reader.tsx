@@ -11,16 +11,19 @@
  */
 import Link from "next/link";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { BookmarkIcon, LightbulbIcon, ListTreeIcon, MessageCircleQuestionIcon, MinusIcon, PlusIcon, RefreshCwIcon, XIcon } from "lucide-react";
+import { BookmarkIcon, CheckIcon, LightbulbIcon, ListChecksIcon, ListTreeIcon, MessageCircleQuestionIcon, MinusIcon, PlusIcon, RefreshCwIcon, XIcon } from "lucide-react";
 import {
-	BOOK_CONTEXT_MAX_CHARS, isEntryDue, type BookContents, type BookDetail, type BookEntry, type BookEntryRating, type BookEntryUpdate, type BookHighlight, type BookHighlightColor, type BookImageInput, type BookRegion,
+	BOOK_CONTEXT_MAX_CHARS, isEntryDue, sectionKeys, sectionProgress, toggleSection, type BookContents, type BookContentsEntry, type BookExercise, type BookDetail, type BookEntry, type BookEntryRating, type BookEntryUpdate, type BookHighlight, type BookHighlightColor, type BookImageInput, type BookRegion,
 	type BookNote, type BookNoteUpdate, type BookThread, type BookThreadContext,
 } from "@/src/core";
 import { TopBar } from "@/components/top-bar";
 import { BrailleSpinner } from "@/components/braille-spinner";
 import { Button } from "@/components/ui/button";
 import { Hint } from "@/components/ui/hint";
-import { capturePage, captureRegion, openBookPdf, outlinePage, pageSize, pageText, readOutline, type OutlineEntry, type PageSize, type PDFDocumentProxy } from "./pdf";
+import { capturePage, captureRegion, exerciseSpots, openBookPdf, outlinePage, pageSize, pageText, readOutline, type OutlineEntry, type PageSize, type PDFDocumentProxy } from "./pdf";
+import { ExerciseList } from "./exercise-list";
+import { ProgressBar } from "./progress-bar";
+import { useBookProgress } from "./use-book-progress";
 import { PdfPage, type ReaderSelection } from "./pdf-page";
 import { PdfPathPicker } from "./pick-pdf";
 import { ThreadPanel, type PanelView, type ReaderDraft } from "./thread-panel";
@@ -45,6 +48,7 @@ const NO_THREADS: readonly BookThread[] = [];
 const NO_HIGHLIGHTS: readonly BookHighlight[] = [];
 const NO_ENTRIES: readonly BookEntry[] = [];
 const NO_NOTES: readonly BookNote[] = [];
+const NO_EXERCISES: readonly BookExercise[] = [];
 /** A teaser asked from the top bar is about the page as a whole. */
 const FULL_PAGE: BookRegion = { x: 0, y: 0, width: 1, height: 1 };
 /** A note is saved this long after the last keystroke. */
@@ -116,6 +120,10 @@ export function BookReader({ bookId }: { bookId: string }) {
 	const patch = useCallback((body: Record<string, unknown>, keepalive = false) => fetch(api, {
 		method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), keepalive,
 	}), [api]);
+	/** Finished sections and done exercises. */
+	const tracking = useBookProgress(bookId, failureOf, setNotice);
+	// Stable, unlike the `tracking` object itself.
+	const { reload: reloadProgress, cycleExercise } = tracking;
 
 	// ── the document ────────────────────────────────────────────────────────
 	const [doc, setDoc] = useState<PDFDocumentProxy | null>(null);
@@ -718,8 +726,9 @@ export function BookReader({ bookId }: { bookId: string }) {
 	/** The draft's region stays outlined on its page while the question is written. */
 	const draftSelection = useMemo<ReaderSelection | null>(() => draft && panelOpen && view.kind === "draft" ? { region: draft.region } : null, [draft, panelOpen, view.kind]);
 
-	// ── outline ─────────────────────────────────────────────────────────────
-	const [outlineOpen, setOutlineOpen] = useState(false);
+	// ── the side list: the contents, or the exercises ───────────────────────
+	const [navTab, setNavTab] = useState<"contents" | "exercises" | null>(null);
+	const outlineOpen = navTab !== null;
 	const [outline, setOutline] = useState<OutlineEntry[] | null>(null);
 	useEffect(() => {
 		setOutline(null);
@@ -739,21 +748,48 @@ export function BookReader({ bookId }: { bookId: string }) {
 			const res = await fetch(`${api}/contents`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ rebuild }) });
 			if (!res.ok) { setContentsProblem(await failureOf(res)); return; }
 			setPrintedContents(((await res.json()) as { contents: BookContents }).contents);
+			// Progress is counted over the contents: the server's list changed.
+			void reloadProgress();
 		} catch {
 			setContentsProblem(t("The contents page could not be read. Check that the app is still running."));
 		} finally {
 			setReadingContents(false);
 		}
-	}, [api]);
+	}, [api, reloadProgress]);
 	const askedContents = useRef(false);
 	useEffect(() => {
-		if (!outlineOpen || outline === null || outline.length > 0 || printedContents || askedContents.current) return;
+		if (navTab !== "contents" || outline === null || outline.length > 0 || printedContents || askedContents.current) return;
 		askedContents.current = true;
 		void readPrintedContents(false);
-	}, [outlineOpen, outline, printedContents, readPrintedContents]);
+	}, [navTab, outline, printedContents, readPrintedContents]);
 	const contentsFrom = printedContents?.fromPages.length
 		? printedContents.fromPages.length === 1 ? String(printedContents.fromPages[0]) : `${printedContents.fromPages[0]}–${printedContents.fromPages[printedContents.fromPages.length - 1]}`
 		: "";
+
+	// ── progress ────────────────────────────────────────────────────────────
+	/** The contents as the list shows them, each with a box to tick once read. */
+	const shownSections = useMemo<BookContentsEntry[]>(() => outline?.length
+		? outline.map((entry) => ({ title: entry.title, depth: entry.depth, label: "" }))
+		: printedContents?.entries ?? [], [outline, printedContents]);
+	const shownKeys = useMemo(() => sectionKeys(shownSections), [shownSections]);
+	const finishedSections = tracking.progress?.sections;
+	const finished = useMemo(() => new Set(finishedSections ?? []), [finishedSections]);
+	/** Counted over the server's list, which knows each bookmark's page; the shown one until it has one. */
+	const counted = tracking.sections.length ? tracking.sections : shownSections;
+	const reading = finishedSections && counted.length ? sectionProgress(counted, finishedSections, numPages || undefined) : null;
+	const exerciseList = tracking.progress?.exercises;
+	const exercisesByPage = useMemo(() => {
+		const map = new Map<number, BookExercise[]>();
+		for (const exercise of exerciseList ?? []) map.set(exercise.page, [...(map.get(exercise.page) ?? []), exercise]);
+		return map;
+	}, [exerciseList]);
+	const exerciseTotal = exerciseList?.length ?? 0;
+	const exerciseDone = exerciseList?.filter((exercise) => exercise.status !== "todo").length ?? 0;
+	const jumpToExercise = useCallback(async (exercise: BookExercise) => {
+		const spot = doc ? (await exerciseSpots(doc, exercise.page, [exercise])).get(exercise.id) : undefined;
+		scrollToPage(exercise.page, spot !== undefined ? { x: 0, y: Math.max(0, spot - 0.02), width: 1, height: 0.04 } : undefined);
+		if (!wide) setNavTab(null);
+	}, [doc, scrollToPage, wide]);
 
 	// ── page field ──────────────────────────────────────────────────────────
 	const [pageField, setPageField] = useState<string | null>(null);
@@ -784,6 +820,24 @@ export function BookReader({ bookId }: { bookId: string }) {
 	};
 
 	const title = detail?.book.title ?? t("Book");
+	const navTabButton = (value: "contents" | "exercises", text: string) => (
+		<button type="button" role="tab" aria-selected={navTab === value} data-testid={`reader-nav-${value}`} onClick={() => setNavTab(value)}
+			className={`cursor-pointer rounded-md px-2 py-1 font-ui text-xs transition-colors ${navTab === value ? "bg-secondary text-foreground" : "text-muted-foreground hover:text-foreground"}`}>
+			{text}
+		</button>
+	);
+	const sectionCheck = (index: number, sectionTitle: string) => {
+		const done = finished.has(shownKeys[index] ?? "");
+		return (
+			<button type="button" role="checkbox" aria-checked={done} data-testid="reader-section-check" disabled={!tracking.progress}
+				aria-label={done ? t("{0}: mark it unread", [sectionTitle]) : t("{0}: mark it read", [sectionTitle])}
+				title={done ? t("Read. Click to mark it unread.") : t("Mark it read")}
+				onClick={() => { if (tracking.progress) tracking.saveSections(toggleSection(shownSections, tracking.progress.sections, index)); }}
+				className={`flex size-3.5 shrink-0 cursor-pointer items-center justify-center rounded-sm border transition-colors disabled:cursor-default disabled:opacity-40 ${done ? "border-success bg-success text-white" : "border-input hover:border-foreground/50"}`}>
+				{done && <CheckIcon className="size-2.5" aria-hidden="true" />}
+			</button>
+		);
+	};
 	return (
 		<div className="flex h-dvh min-w-0 flex-col" data-testid="book-reader"
 			onKeyDown={(event) => {
@@ -815,7 +869,15 @@ export function BookReader({ bookId }: { bookId: string }) {
 							<Hint label={t("Zoom in")} side="bottom"><Button type="button" variant="ghost" size="icon-sm" aria-label={t("Zoom in")} disabled={zoom >= ZOOM_STEPS.at(-1)!} onClick={() => stepZoom(1)}><PlusIcon /></Button></Hint>
 						</div>
 						<Hint label={t("Contents")} side="bottom">
-							<Button type="button" variant={outlineOpen ? "secondary" : "ghost"} size="icon-sm" aria-label={t("Contents")} aria-pressed={outlineOpen} data-testid="reader-outline-toggle" onClick={() => setOutlineOpen((open) => !open)}><ListTreeIcon /></Button>
+							<Button type="button" variant={navTab === "contents" ? "secondary" : "ghost"} size="icon-sm" aria-label={t("Contents")} aria-pressed={navTab === "contents"} data-testid="reader-outline-toggle"
+								onClick={() => setNavTab((tab) => tab === "contents" ? null : "contents")}><ListTreeIcon /></Button>
+						</Hint>
+						<Hint label={exerciseTotal > 0 ? t("Exercises · {0} of {1} done", [exerciseDone, exerciseTotal]) : t("Exercises")} side="bottom">
+							<Button type="button" variant={navTab === "exercises" ? "secondary" : "ghost"} size="sm" aria-label={t("Exercises")} aria-pressed={navTab === "exercises"} data-testid="reader-exercises-toggle" className="shrink-0 font-ui text-xs"
+								onClick={() => setNavTab((tab) => tab === "exercises" ? null : "exercises")}>
+								<ListChecksIcon />
+								{exerciseTotal > 0 && <span>{exerciseDone}/{exerciseTotal}</span>}
+							</Button>
 						</Hint>
 						<Hint label={t("Brain teaser on this page")} side="bottom">
 							<Button type="button" variant="ghost" size="icon-sm" aria-label={t("Brain teaser on this page")} data-testid="reader-page-teaser" disabled={threads.opening}
@@ -844,8 +906,27 @@ export function BookReader({ bookId }: { bookId: string }) {
 			</TopBar>
 			<div ref={body} className={`relative flex min-h-0 min-w-0 flex-1 ${wide ? "flex-row" : "flex-col"}`}>
 				{outlineOpen && ready && (
-					<nav aria-label={t("Contents")} data-testid="reader-outline"
+					<nav aria-label={navTab === "exercises" ? t("Exercises") : t("Contents")} data-testid="reader-outline"
 						className={`flex flex-col overflow-y-auto border-r border-border bg-background py-2 ${wide ? "w-64 shrink-0" : "absolute inset-y-0 left-0 z-20 w-72 max-w-[85%] shadow-xl"}`}>
+						<div role="tablist" className="flex shrink-0 gap-1 px-2 pb-2">
+							{navTabButton("contents", t("Contents"))}
+							{navTabButton("exercises", exerciseTotal > 0 ? `${t("Exercises")} ${exerciseDone}/${exerciseTotal}` : t("Exercises"))}
+						</div>
+						{navTab === "exercises" ? (
+							<ExerciseList progress={tracking.progress} sections={tracking.sections} finding={tracking.finding} currentPage={currentPage}
+								onJump={(exercise) => void jumpToExercise(exercise)} onMark={tracking.markExercise} onRemove={tracking.removeExercise}
+								onAdd={tracking.addExercise} onFindAgain={() => void tracking.findAgain()} />
+						) : (
+						<>
+						{reading && (
+							<div data-testid="reader-reading-progress" className="flex shrink-0 flex-col gap-1.5 px-3 pb-2">
+								<div className="flex items-baseline justify-between gap-2 font-ui text-xs text-muted-foreground">
+									<span>{t("Read: {0}%", [Math.round((reading.read ?? 0) * 100)])}</span>
+									<span>{t("{0} of {1} sections", [reading.done, reading.total])}</span>
+								</div>
+								<ProgressBar value={reading.read ?? 0} label={t("Read")} />
+							</div>
+						)}
 						{outline === null && <div className="px-3 py-2"><BrailleSpinner label={t("Loading contents")} /></div>}
 						{outline?.length === 0 && (printedContents ? (
 							<>
@@ -858,17 +939,19 @@ export function BookReader({ bookId }: { bookId: string }) {
 								</div>
 								{contentsProblem && <p role="alert" className="px-3 pb-1 font-ui text-xs text-destructive">{contentsProblem}</p>}
 								{printedContents.entries.map((entry, index) => (
-									<button key={index} type="button" data-testid="reader-contents-entry" disabled={entry.page === undefined}
-										title={entry.page === undefined ? t("{0} (its page was not found)", [entry.title]) : t("{0} (PDF page {1})", [entry.title, entry.page])}
-										style={{ paddingLeft: 12 + entry.depth * 12 }}
-										className={`flex shrink-0 cursor-pointer items-baseline gap-2 py-1 pr-3 text-left font-prose text-sm text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground disabled:cursor-default disabled:opacity-60 disabled:hover:bg-transparent ${entry.depth === 0 ? "font-medium text-foreground/80" : ""}`}
-										onClick={() => {
-											if (entry.page !== undefined) scrollToPage(entry.page);
-											if (!wide) setOutlineOpen(false);
-										}}>
-										<span className="min-w-0 flex-1 truncate">{entry.title}</span>
-										{entry.label && <span className="shrink-0 font-ui text-xs tabular-nums">{entry.label}</span>}
-									</button>
+									<div key={index} className="flex shrink-0 items-center gap-1 transition-colors hover:bg-accent/50" style={{ paddingLeft: 10 + entry.depth * 12 }}>
+										{sectionCheck(index, entry.title)}
+										<button type="button" data-testid="reader-contents-entry" disabled={entry.page === undefined}
+											title={entry.page === undefined ? t("{0} (its page was not found)", [entry.title]) : t("{0} (PDF page {1})", [entry.title, entry.page])}
+											className={`flex min-w-0 flex-1 cursor-pointer items-baseline gap-2 py-1 pl-1 pr-3 text-left font-prose text-sm text-muted-foreground transition-colors hover:text-foreground disabled:cursor-default disabled:opacity-60 ${entry.depth === 0 ? "font-medium text-foreground/80" : ""}`}
+											onClick={() => {
+												if (entry.page !== undefined) scrollToPage(entry.page);
+												if (!wide) setNavTab(null);
+											}}>
+											<span className="min-w-0 flex-1 truncate">{entry.title}</span>
+											{entry.label && <span className="shrink-0 font-ui text-xs tabular-nums">{entry.label}</span>}
+										</button>
+									</div>
 								))}
 							</>
 						) : readingContents ? (
@@ -884,16 +967,21 @@ export function BookReader({ bookId }: { bookId: string }) {
 							</div>
 						))}
 						{outline?.map((entry, index) => (
-							<button key={index} type="button" title={entry.title} style={{ paddingLeft: 12 + entry.depth * 12 }}
-								className="shrink-0 cursor-pointer truncate py-1 pr-3 text-left font-prose text-sm text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
-								onClick={() => {
-									if (doc) void outlinePage(doc, entry.dest).then((page) => { if (page) scrollToPage(page); });
-									// Floating over the page, the list has done its job once an entry is chosen.
-									if (!wide) setOutlineOpen(false);
-								}}>
-								{entry.title}
-							</button>
+							<div key={index} className="flex shrink-0 items-center gap-1 transition-colors hover:bg-accent/50" style={{ paddingLeft: 10 + entry.depth * 12 }}>
+								{sectionCheck(index, entry.title)}
+								<button type="button" title={entry.title}
+									className="min-w-0 flex-1 cursor-pointer truncate py-1 pl-1 pr-3 text-left font-prose text-sm text-muted-foreground transition-colors hover:text-foreground"
+									onClick={() => {
+										if (doc) void outlinePage(doc, entry.dest).then((page) => { if (page) scrollToPage(page); });
+										// Floating over the page, the list has done its job once an entry is chosen.
+										if (!wide) setNavTab(null);
+									}}>
+									{entry.title}
+								</button>
+							</div>
 						))}
+						</>
+						)}
 					</nav>
 				)}
 				<div ref={scroller} tabIndex={0} data-testid="reader-scroll" data-reader-viewport="" onScroll={onScroll}
@@ -930,6 +1018,7 @@ export function BookReader({ bookId }: { bookId: string }) {
 										threads={threadsByPage.get(pageNumber) ?? NO_THREADS} highlights={highlightsByPage.get(pageNumber) ?? NO_HIGHLIGHTS}
 										entries={entriesByPage.get(pageNumber) ?? NO_ENTRIES} masked={recalling?.page === pageNumber ? recalling.region : null}
 										notes={notesByPage.get(pageNumber) ?? NO_NOTES} activeNoteId={pageNumber === openNotePage ? openNoteId : null}
+										exercises={exercisesByPage.get(pageNumber) ?? NO_EXERCISES} onMarkExercise={cycleExercise}
 										activeThreadId={pageNumber === activeThreadPage ? activeThreadId : null}
 										selection={selection?.page === pageNumber ? selection : draft?.page === pageNumber ? draftSelection : null}
 										toolbar={selection?.page === pageNumber}

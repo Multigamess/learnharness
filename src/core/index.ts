@@ -107,6 +107,7 @@ export * from "./side-chat.ts";
 export * from "./books.ts";
 // book-contents.ts: a book's contents read from its printed contents page. Pure.
 export * from "./book-contents.ts";
+export * from "./book-progress.ts";
 // i18n.ts (i18n wave): the interface languages and the pure translate/format functions.
 export * from "./i18n.ts";
 export * from "./plugins.ts";

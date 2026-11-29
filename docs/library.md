@@ -32,7 +32,7 @@ The path passes the same guard as other learner files: known credential and priv
 
 ## Read
 
-The reader opens at the page you last read. The top bar has the page field (type a number, press Enter), zoom, the table of contents, and the questions panel.
+The reader opens at the page you last read. The top bar has the page field (type a number, press Enter), zoom, the table of contents, the exercises, and the questions panel.
 
 Pinch on a touchpad, or hold Ctrl and turn the mouse wheel, to zoom the PDF between 50 % and 300 % around the pointer: the point under it stays where it is. Over the PDF this zooms the PDF, not the whole window. During the gesture the pages stretch their current picture, then redraw sharply a moment after it ends.
 
@@ -47,6 +47,21 @@ Many PDFs print a table of contents but carry no bookmarks. For those, the app r
 It happens on its own when a PDF without bookmarks is added, and otherwise the first time Contents is opened (a few seconds). The result is kept with the book; **Read the contents page again** (the circular arrow) redoes it, for example after setting up a Cheap model. The list shows each entry's printed page number; clicking goes to the right PDF page. A scanned PDF has no text to read, so this does not work for it yet.
 
 Pages are drawn on demand, and the file is loaded in ranges, so long books and large scans open without loading the whole file.
+
+## Progress
+
+The reader keeps track of how far you are, in two ways. Both are saved with the book, and the Library (and each course page) shows them under the book's title: **Read: 35 %**, **Exercises: 12/40**.
+
+**Sections read.** Every entry of the Contents list has a box. Tick it once you have read that part. Ticking a chapter ticks its sections; ticking a chapter's last section ticks the chapter; unticking a section unticks the chapter above it. The top of the list shows how much of the book the ticked parts cover, **by pages**: a 40-page chapter counts four times a 10-page one. A part runs from its first page to the next entry at its level, the last one to the end of the book. This works with the PDF's own bookmarks and with contents read from the printed contents page.
+
+**Exercises.** The app looks through the PDF's text for exercise headings: "Exercice 3 : Distance ultramétrique", "Exercice I.2.4.", "Exercise 2.4", "Problème 2", "Ex. 5". It does this when the book is added, or the first time it is opened. A heading counts at the start of a line and with a capital letter, so "l'exercice 3 montre que…" is not one. The contents pages are skipped. After a heading such as "Correction", "Corrigés", "Solutions" or "Indications", an exercise already listed comes back as its solution and is not counted again. Once every listed one has had its solution, the same number is a new exercise: the next exam paper, or the next chapter's numbering.
+
+Each exercise is **to do**, **done**, or **to go over again** (done once, worth redoing). Change it in two places:
+
+- **On the page**: a box in the left margin, beside the exercise's heading. A click moves it from to do to done, then to go over again, then back to to do.
+- **In the Exercises list** (the checklist button in the top bar, or the Exercises tab of the side list): grouped by chapter, or by page on a sheet without contents. Tick the box for done. The circular arrow marks it to go over again. The cross takes it off the list. Clicking a name goes to the exercise. Filters show what is left to do, or what to go over again.
+
+An exercise the search missed can be added by hand, on the page in view: type its name at the bottom of the list. **Search the text again** reads the text once more. The marks are kept, and the exercises you took off the list stay off. A scanned PDF has no text, so its exercises can only be added by hand.
 
 ## Select a region
 
@@ -143,7 +158,7 @@ Under the learning-data folder:
 
 | Data | Files |
 | --- | --- |
-| The book record: path, reading position, course, threads (questions, explanations, recalls, teasers), highlights, bank entries and their recall history, notes, contents read from the printed contents page | `books/<id>/book.json` |
+| The book record: path, reading position, course, threads (questions, explanations, recalls, teasers), highlights, bank entries and their recall history, notes, contents read from the printed contents page, the PDF's bookmarks with their pages, progress (sections read, exercises and their status) | `books/<id>/book.json` |
 | The app's own copy of the PDF, when the book keeps one | `books/<id>/book.pdf` |
 | A PDF arriving from the browser, until its last piece | `books/.uploads/` |
 | The region and page images of each thread and bank entry, and the pictures in notes | `books/<id>/images/` |
@@ -163,6 +178,7 @@ Library threads are separate from teaching sessions and from the knowledge graph
 | The model call, its lookup tools and its instructions | [`src/agent/book-reader.ts`](../src/agent/book-reader.ts) |
 | Book text index, search and page rendering for lookups | [`src/server/book-lookup.ts`](../src/server/book-lookup.ts) |
 | Contents from the printed contents page: finding the pages, the line parser, placing printed page numbers, checking the model's list (pure); the service's `buildContents` | [`src/core/book-contents.ts`](../src/core/book-contents.ts), [`src/server/books.ts`](../src/server/books.ts), `listBookContents` in [`src/agent/book-reader.ts`](../src/agent/book-reader.ts), `POST /api/books/:id/contents` |
+| Progress: section keys, ticking, reading by pages, the exercise heading detector, merging a new search (pure); the service's `progress`, `setSections`, `markExercise`, `addExercise`, `removeExercise`; bookmarks read on the server | [`src/core/book-progress.ts`](../src/core/book-progress.ts), [`src/server/books.ts`](../src/server/books.ts), `bookOutlineEntries` in [`src/server/book-lookup.ts`](../src/server/book-lookup.ts), `app/api/books/:id/progress/**`, [`components/library/exercise-list.tsx`](../components/library/exercise-list.tsx), [`components/library/use-book-progress.ts`](../components/library/use-book-progress.ts) |
 | Browsing the computer for a PDF (folder listings under the guard) | [`src/server/book-browse.ts`](../src/server/book-browse.ts), [`components/library/file-browser.tsx`](../components/library/file-browser.tsx) |
 | Courses: folders and books read as one view, and each course's own page | [`src/server/courses.ts`](../src/server/courses.ts), [`src/store/courses.ts`](../src/store/courses.ts), [`components/library/course-info.tsx`](../components/library/course-info.tsx) |
 | Reader UI, the Library and course pages | [`components/library/`](../components/library/) |

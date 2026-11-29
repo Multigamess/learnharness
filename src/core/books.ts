@@ -13,6 +13,7 @@
  * byte-range parsing. Browser-safe: no node builtins.
  */
 import type { BookContents } from "./book-contents.ts";
+import type { BookOutline, BookProgress, BookProgressSummary } from "./book-progress.ts";
 
 /** The book record format this build writes and understands. */
 export const CURRENT_BOOK_VERSION = 1;
@@ -252,6 +253,10 @@ export interface BookRecord {
 	courseId?: string;
 	/** Contents read from the book's printed contents page, for a PDF without bookmarks. */
 	contents?: BookContents;
+	/** The PDF's own bookmarks with their pages, read by the server to count progress. */
+	outline?: BookOutline;
+	/** Finished sections and done exercises. Absent until the book is first read for progress. */
+	progress?: BookProgress;
 }
 
 /** The library list's row. */
@@ -269,6 +274,8 @@ export interface BookSummary {
 	entryCount: number;
 	dueCount: number;
 	noteCount: number;
+	/** Finished sections and done exercises. */
+	progress: BookProgressSummary;
 	courseId?: string;
 	/** The app keeps its own copy of the PDF. */
 	copied: boolean;
